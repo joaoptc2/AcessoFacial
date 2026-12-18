@@ -692,6 +692,11 @@ export function ControllersPage() {
                     <span className="pill" title="Eventos via HTTP phone-home (piloto) — comando continua pelo SDK">
                       HTTP
                     </span>
+                  )}{" "}
+                  {c.maintenanceSinceUtc && (
+                    <span className="pill pill-warning" title={c.maintenanceNote ?? "Tráfego automático pausado"}>
+                      Em manutenção
+                    </span>
                   )}
                 </td>
                 <td>
