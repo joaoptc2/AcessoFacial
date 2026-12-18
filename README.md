@@ -256,6 +256,9 @@ firewall do servidor **para a rede dos aparelhos**. Na subida, o log diz
 `Phone-home: servidor TCP escutando em …` (ou o erro, se a porta estiver ocupada).
 
 ### Ativar numa porta (piloto)
+Roteiro completo do piloto, com portas sugeridas, testes e volta atrás:
+[`docs/piloto-phone-home.md`](docs/piloto-phone-home.md).
+
 Tela do controlador → aba **Rede** → "Aparelho chama o servidor" → **Ativar nesta porta**.
 Pelo canal que já funciona, o servidor grava no aparelho o keep-alive, o modo cliente TCP e o
 IP/porta do servidor (sem mexer no IP/DHCP do próprio aparelho) e pede a conexão. **Só depois

@@ -251,6 +251,13 @@ A porta 5080 (API) deve ficar **fechada** para fora do próprio servidor — só
 (porta 80/443) deve ser alcançável pela rede do hospital. Não abra a porta da API para
 a LAN geral.
 
+Se usar o modo "aparelho chama o servidor" (`PhoneHome__Enabled=true`), libere a porta dele
+(padrão 8000) **somente para a sub-rede dos aparelhos** — nunca para a LAN geral:
+```bash
+sudo ufw allow from 192.168.19.0/24 to any port 8000 proto tcp
+```
+Ver `docs/piloto-phone-home.md`.
+
 ## 11. Cadastrar os controladores
 
 Com tudo no ar, acesse `http://acesso.hospital.local/`, faça login com o admin do
@@ -407,6 +414,17 @@ sudo systemctl start hospitalaccess-api
 > DESATUALIZADO para esta versão do sistema — falta aplicar: `<migration>`"**, apontando esta
 > seção (nos logs, o erro cru é `42703 column ... does not exist`). O script idempotente
 > (opção a) é seguro de re-rodar — ele aplica apenas o que falta.
+
+### Notas da versão de 2026-12 (manutenção por porta, reboot remoto, phone-home)
+
+- **Migrations novas:** `ControllerMaintenance` e `AddEventChannel`. Ambas só **acrescentam
+  colunas** (anuláveis ou com valor padrão), então a volta rápida do passo 4 funciona sem
+  restaurar o banco: a versão anterior ignora as colunas a mais.
+- **Configuração nova, toda opcional:** `PhoneHome__*` (desligado por padrão: sem mexer no
+  `api.env`, nada muda no comportamento) e `Device__RestrictCallbackToPilotControllers`
+  (desligado). Para ligar o phone-home, siga `docs/piloto-phone-home.md`.
+- **Verificação extra:** em *Controladores → (porta) → aba Manutenção* aparecem "Reiniciar
+  controlador" e o modo manutenção; na aba Rede, o painel "Aparelho chama o servidor".
 
 ## Checklist rápido de verificação pós-instalação
 - [ ] `systemctl status hospitalaccess-api` — `active (running)`.
