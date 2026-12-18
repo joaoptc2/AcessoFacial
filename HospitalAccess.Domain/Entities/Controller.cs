@@ -105,6 +105,16 @@ public class Controller
     /// </summary>
     public ControllerConnectionMode ConnectionMode { get; set; } = ControllerConnectionMode.TcpClient;
 
+    /// <summary>
+    /// Qual canal CAPTURA os eventos de acesso deste controlador — <see cref="EventChannel.Sdk"/>
+    /// (padrão, push/coleta pelo SDK TCP) ou <see cref="EventChannel.HttpPhoneHome"/> (piloto
+    /// 2026-11: o aparelho empurra por HTTP em vez de TCP). O comando (abrir porta, cadastro)
+    /// continua sempre pelo SDK/TCP nos dois casos — isto só decide a origem do log de acesso.
+    /// Trocar aqui NÃO reconfigura o aparelho: ele precisa estar configurado localmente para
+    /// discar no modo escolhido (não há comando remoto no SDK para isso).
+    /// </summary>
+    public EventChannel EventChannel { get; set; } = EventChannel.Sdk;
+
     /// <summary>Última vez que o relógio deste controlador foi sincronizado com o servidor.</summary>
     public DateTime? LastClockSyncAtUtc { get; set; }
 
@@ -113,6 +123,20 @@ public class Controller
 
     /// <summary>Mensagem do último erro de comunicação no health-check (quando offline).</summary>
     public string? LastReachError { get; set; }
+
+    /// <summary>
+    /// Em manutenção desde (UTC). Null = em operação. Porta em manutenção não recebe tráfego
+    /// AUTOMÁTICO — monitoramento, coleta de registros, cadastros e remoções ficam em espera, sem
+    /// tocar o aparelho — e volta ao normal ao sair da manutenção, sem perder permissões. Comandos
+    /// manuais da tela continuam liberados ("Testar conexão" é como se confere que ela voltou).
+    ///
+    /// Existe por causa do Quarto 9: morto por semanas, ele sozinho consumia 20% de todo o tempo
+    /// de comunicação (nov/2026) só para o sistema redescobrir, a cada ciclo, que não respondia.
+    /// </summary>
+    public DateTime? MaintenanceSinceUtc { get; set; }
+
+    /// <summary>Motivo da manutenção, livre (ex.: "aguardando troca da fonte"). Até 200 caracteres.</summary>
+    public string? MaintenanceNote { get; set; }
 
     public ICollection<AccessPermission> Permissions { get; set; } = new List<AccessPermission>();
 }

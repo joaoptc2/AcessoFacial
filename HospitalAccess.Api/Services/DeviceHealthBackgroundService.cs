@@ -3,6 +3,7 @@ using HospitalAccess.Application.Diagnostics;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using HospitalAccess.Api.Options;
+using HospitalAccess.Domain.Enums;
 using HospitalAccess.Gateway;
 using HospitalAccess.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
@@ -107,37 +108,46 @@ public sealed class DeviceHealthBackgroundService : BackgroundService
         });
         await Task.WhenAll(tasks);
         sw.Stop();
-        var unreachable = offlineControllers.Select(c => $"{c.Name} ({c.IpAddress})").ToList();
+        // Porta em manutenção continua sendo verificada (ping/tcp, fora da fila do protocolo) — é
+        // assim que a tela mostra que ela voltou a responder —, mas não entra no alerta de offline
+        // nem na suspeita de gargalo local: estar fora do ar é o esperado dela.
+        var emOperacao = controllers.Where(c => c.MaintenanceSinceUtc is null).ToList();
+        var offlineEmOperacao = offlineControllers.Where(c => c.MaintenanceSinceUtc is null).ToList();
+        var unreachable = offlineEmOperacao.Select(c => $"{c.Name} ({c.IpAddress})").ToList();
 
-        var offline = controllers.Count - reachable;
+        var offline = offlineEmOperacao.Count;
+        var reachableEmOperacao = emOperacao.Count - offline;
         // Nomeia os inalcançáveis na própria linha (até 5) — sem isso o operador via a contagem
         // mas precisava abrir o painel para descobrir QUAL aparelho olhar.
         var offlineNames = string.Join(", ", unreachable.Take(5))
             + (unreachable.Count > 5 ? $" (+{unreachable.Count - 5})" : "");
 
-        if (HealthProbeHeuristics.SuspectLocalBottleneck(offline, controllers.Count))
+        if (HealthProbeHeuristics.SuspectLocalBottleneck(offline, emOperacao.Count))
         {
             // Muitos caindo DE UMA VEZ = sinal de gargalo LOCAL (não dos aparelhos). Loga o estado
             // do thread pool para diagnóstico — essa é a instrumentação para "ver" o problema.
             ThreadPool.GetAvailableThreads(out var worker, out var io);
             _logger.LogWarning(
                 "Health-check: {Reach}/{Total} alcançáveis em {Ms}ms (⚠ {Off} inalcançáveis DE UMA VEZ — suspeita de gargalo local). Inalcançáveis: {Names}. ThreadPool: worker livres={W}, IO livres={IO}, threads={Count}.",
-                reachable, controllers.Count, sw.ElapsedMilliseconds, offline, offlineNames, worker, io, ThreadPool.ThreadCount);
+                reachableEmOperacao, emOperacao.Count, sw.ElapsedMilliseconds, offline, offlineNames, worker, io, ThreadPool.ThreadCount);
         }
         else if (offline > 0)
         {
             // Caso comum: um ou poucos aparelhos realmente fora (energia/cabo/IP) — sem alarde
             // de gargalo, mas em Warning e dizendo quem é.
             _logger.LogWarning("Health-check: {Reach}/{Total} alcançáveis em {Ms}ms. Inalcançáveis: {Names}.",
-                reachable, controllers.Count, sw.ElapsedMilliseconds, offlineNames);
+                reachableEmOperacao, emOperacao.Count, sw.ElapsedMilliseconds, offlineNames);
         }
         else
         {
             _logger.LogInformation("Health-check: {Reach}/{Total} alcançáveis em {Ms}ms.",
-                reachable, controllers.Count, sw.ElapsedMilliseconds);
+                reachableEmOperacao, emOperacao.Count, sw.ElapsedMilliseconds);
         }
 
-        if (offline > 0) await TryRelocateOfflineAsync(offlineControllers.ToList(), ct);
+        // Relocalização vale também para porta em manutenção: se ela reaparecer em outro IP, melhor saber.
+        // Porta phone-home fica de fora: o IP dela vem da própria conexão.
+        var relocatable = offlineControllers.Where(c => c.ConnectionMode != ControllerConnectionMode.TcpServerClient).ToList();
+        if (relocatable.Count > 0) await TryRelocateOfflineAsync(relocatable, ct);
     }
 
     /// <summary>
@@ -199,7 +209,15 @@ public sealed class DeviceHealthBackgroundService : BackgroundService
             // Push recente prova presença sem custo de rede: aparelho falou conosco há menos de
             // dois ciclos (evento, keep-alive 0x22 ou teste 0xA0).
             var lastPush = _gateway.GetLastPushActivityUtc(controller.SerialNumber);
-            if (lastPush is not null && DateTime.UtcNow - lastPush < _interval * 2)
+            if (controller.ConnectionMode == ControllerConnectionMode.TcpServerClient)
+            {
+                // Phone-home: presença = a conexão que ele abriu. Não pingar o IP cadastrado —
+                // com DHCP ele pode já pertencer a outro aparelho e daria um falso "online".
+                reachable = _gateway.GetPhoneHomeSession(controller.SerialNumber) is not null;
+                if (!reachable)
+                    error = "Aparelho não está conectado ao servidor (modo phone-home): confira energia/rede e o modo cliente TCP do aparelho.";
+            }
+            else if (lastPush is not null && DateTime.UtcNow - lastPush < _interval * 2)
             {
                 reachable = true;
             }

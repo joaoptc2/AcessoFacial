@@ -55,6 +55,9 @@ namespace HospitalAccess.Infrastructure.Persistence.Migrations
                     b.Property<long?>("RecordSerialNumber")
                         .HasColumnType("bigint");
 
+                    b.Property<int>("Source")
+                        .HasColumnType("integer");
+
                     b.Property<DateTime>("TimestampUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -209,6 +212,9 @@ namespace HospitalAccess.Infrastructure.Persistence.Migrations
                     b.Property<int>("ConnectionMode")
                         .HasColumnType("integer");
 
+                    b.Property<int>("EventChannel")
+                        .HasColumnType("integer");
+
                     b.Property<string>("HomeAssistantRoomId")
                         .IsRequired()
                         .HasColumnType("text");
@@ -227,6 +233,13 @@ namespace HospitalAccess.Infrastructure.Persistence.Migrations
                         .HasColumnType("text");
 
                     b.Property<DateTime?>("LastSeenUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("MaintenanceNote")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)");
+
+                    b.Property<DateTime?>("MaintenanceSinceUtc")
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<string>("Name")

@@ -71,6 +71,41 @@ public sealed class OfflineCollectionOptions
     public bool SkipWhenPushHealthy { get; set; }
 }
 
+/// <summary>
+/// Modo "aparelho chama o servidor" (phone-home TCP). Desligado por padrão: com Enabled=false o
+/// servidor não abre a porta e os aparelhos seguem no modo em que o servidor disca para eles.
+/// </summary>
+public sealed class PhoneHomeOptions
+{
+    public const string SectionName = "PhoneHome";
+
+    public bool Enabled { get; set; }
+
+    /// <summary>Endereço local em que o servidor escuta (0.0.0.0 = todas as interfaces).</summary>
+    public string ListenAddress { get; set; } = "0.0.0.0";
+
+    /// <summary>Porta TCP em que os aparelhos discam.</summary>
+    public int Port { get; set; } = 8000;
+
+    /// <summary>
+    /// IP DESTE servidor como os aparelhos o enxergam na rede deles — é o que vai gravado no
+    /// aparelho ao ativar o modo. Obrigatório para ativar pela tela.
+    /// </summary>
+    public string AdvertisedServerIp { get; set; } = string.Empty;
+
+    /// <summary>Intervalo de keep-alive gravado no aparelho (segundos).</summary>
+    public int KeepaliveSeconds { get; set; } = 30;
+
+    /// <summary>
+    /// Conexão sem nenhum pacote por mais que isto é derrubada (o aparelho reconecta). 0 = 3× o
+    /// keep-alive, com piso de 90 s.
+    /// </summary>
+    public int IdleTimeoutSeconds { get; set; }
+
+    public TimeSpan EffectiveIdleTimeout =>
+        TimeSpan.FromSeconds(IdleTimeoutSeconds > 0 ? IdleTimeoutSeconds : Math.Max(90, 3 * KeepaliveSeconds));
+}
+
 /// <summary>Sonda de presença dos controladores (painel de status).</summary>
 public sealed class HealthCheckOptions
 {

@@ -4,6 +4,35 @@
 
 export type ControllerConnectionMode = "TcpClient" | "TcpServerClient" | "Udp";
 
+// Canal que CAPTURA os eventos de acesso deste controlador. "Sdk" (padrão) = push/coleta pelo
+// SDK binário por TCP. "HttpPhoneHome" = piloto 2026-11: o aparelho empurra os eventos por HTTP
+// (POST /note/insertNoteFace) em vez de TCP. O comando (abrir porta, cadastro) sempre vai pelo
+// SDK/TCP nos dois casos — isto só decide a origem do log de acesso. Trocar aqui NÃO reconfigura
+// o aparelho: ele precisa estar configurado localmente para discar no modo escolhido.
+export type EventChannel = "Sdk" | "HttpPhoneHome";
+
+// Modo "aparelho chama o servidor" (phone-home TCP) de uma porta.
+export interface PhoneHomeState {
+  serverEnabled: boolean;
+  serverRunning: boolean;
+  advertisedServerIp: string;
+  port: number;
+  /** A porta está no modo phone-home no cadastro. */
+  active: boolean;
+  /** Conexão aberta agora pelo aparelho, ou null. */
+  session: { remoteIp: string; connectedAtUtc: string; lastSeenUtc: string } | null;
+  /** O que o aparelho reporta (só com device=true). clientMode: 0 desligado, 1 UDP, 2 TCP Client. connectStatus: 0 não conectado, 1 conectado. */
+  device: { clientMode: number; serverIp: string; lastKeepaliveUtc: string | null; connectStatus: number } | null;
+  deviceError: string | null;
+}
+
+export interface PhoneHomeEnableResult {
+  connected: boolean;
+  alreadyActive?: boolean;
+  remoteIp?: string;
+  connectStatus?: number;
+}
+
 export interface ControllerDto {
   id: string;
   name: string;
@@ -15,6 +44,23 @@ export interface ControllerDto {
   restartCount: number;
   isRoom: boolean;
   userCount: number;
+  eventChannel: EventChannel;
+  /** Em manutenção desde (UTC); null = em operação. */
+  maintenanceSinceUtc: string | null;
+  maintenanceNote: string | null;
+}
+
+/**
+ * Estado depois de ligar/desligar a manutenção. Na saída: `requeued` = usuários devolvidos à fila
+ * desta porta; `timeGroupsPushed` = se a porta recebeu as grades de horário (false = ainda não
+ * responde, reaplique as grades quando ela voltar).
+ */
+export interface MaintenanceState {
+  inMaintenance: boolean;
+  sinceUtc: string | null;
+  note: string | null;
+  requeued: number;
+  timeGroupsPushed: boolean | null;
 }
 
 export interface ControllerDetailDto {
@@ -27,6 +73,7 @@ export interface ControllerDetailDto {
   timeoutMs: number;
   restartCount: number;
   connectionMode: ControllerConnectionMode;
+  eventChannel: EventChannel;
   lastClockSyncAtUtc: string | null;
   // A senha de comunicação NÃO é retornada pela API (segredo). Apenas indica se há uma definida.
   hasCommunicationPassword: boolean;
@@ -41,6 +88,9 @@ export interface ControllerDetailDto {
   tvIpAddress: string;
   tvPort: number;
   tvLastSeenUtc: string | null;
+  /** Em manutenção desde (UTC); null = em operação. Ver MaintenanceState. */
+  maintenanceSinceUtc: string | null;
+  maintenanceNote: string | null;
 }
 
 // Cadastro simplificado: só nome + IP + SN obrigatórios; o resto tem default no servidor
@@ -55,6 +105,7 @@ export interface CreateControllerRequest {
   connectionMode?: ControllerConnectionMode;
   apiBaseUrl?: string;
   apiPassword?: string;
+  eventChannel?: EventChannel;
   homeAssistantRoomId?: string;
   isRoom?: boolean;
   tvIpAddress?: string;
@@ -70,6 +121,7 @@ export interface UpdateControllerRequest {
   communicationPassword?: string;
   supportsWaitRepeatMessage: boolean;
   connectionMode: ControllerConnectionMode;
+  eventChannel: EventChannel;
   timeoutMs: number;
   restartCount: number;
   apiBaseUrl?: string;

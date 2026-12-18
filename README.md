@@ -232,6 +232,83 @@ registrada nas seções 1-2 para o restante do gateway.
 
 ---
 
+## Aparelho chama o servidor (phone-home TCP) — para usar DHCP
+
+**Problema:** o MAC dos 8190H é aleatório a cada reinício, então com DHCP o IP muda e o
+servidor (que disca para o IP cadastrado) perde o aparelho. A relocalização por broadcast
+remenda isso, mas depende de varredura e de estar na mesma L2.
+
+**Solução:** inverter quem disca. No modo cliente "TCP Client" do protocolo (0x01 0x30), o
+aparelho abre a conexão com o nosso servidor TCP e manda keep-alive (0x19 0x22) com o
+**número de série**. O servidor reconhece o aparelho pelo SN, responde pela mesma conexão e
+passa a mandar os comandos por ela (`CommandDetailFactory.ConnectType.TCPServerClient` + a chave
+do canal, como o modo "TCP Server" do demo oficial). O IP deixa de importar; o do cadastro
+acompanha a conexão (`PhoneHomeBackgroundService`, auditado como `IpPhoneHome a→b`).
+
+**Por porta**, `Controller.ConnectionMode = TcpServerClient`. As demais continuam no modo em
+que o servidor disca — os dois modos convivem.
+
+### Configuração do servidor
+Seção `PhoneHome` (ver `appsettings.example.json`; em produção, variáveis no `api.env`):
+`PhoneHome__Enabled=true`, `PhoneHome__Port` (padrão 8000), `PhoneHome__AdvertisedServerIp`
+(IPv4 deste servidor na rede dos aparelhos — é o que fica gravado neles). Libere a porta no
+firewall do servidor **para a rede dos aparelhos**. Na subida, o log diz
+`Phone-home: servidor TCP escutando em …` (ou o erro, se a porta estiver ocupada).
+
+### Ativar numa porta (piloto)
+Roteiro completo do piloto, com portas sugeridas, testes e volta atrás:
+[`docs/piloto-phone-home.md`](docs/piloto-phone-home.md).
+
+Tela do controlador → aba **Rede** → "Aparelho chama o servidor" → **Ativar nesta porta**.
+Pelo canal que já funciona, o servidor grava no aparelho o keep-alive, o modo cliente TCP e o
+IP/porta do servidor (sem mexer no IP/DHCP do próprio aparelho) e pede a conexão. **Só depois
+que a conexão chega** (até 30 s) a porta troca de modo no cadastro; se não chegar, nada muda e
+a tela mostra o motivo que o aparelho reportou. "Verificar no aparelho" lê o estado do modo
+cliente direto do aparelho (modo, servidor, conectado, último keep-alive).
+
+Com a porta ativa e conectada, **aí sim** ligue o DHCP na mesma aba e salve. Desativar volta a
+porta ao modo em que o servidor disca (desliga o modo cliente no aparelho; "trocar só o
+cadastro" se ele não responder).
+
+### Comportamento
+- Presença (health-check): porta phone-home está online se a conexão dela está aberta. O IP
+  cadastrado não é pingado — com DHCP ele pode já ser de outro aparelho. Ela também fica fora da
+  relocalização por broadcast.
+- Conexão sem nenhum pacote por mais de `IdleTimeoutSeconds` (padrão 3× o keep-alive, mínimo
+  90 s) é derrubada para o aparelho reconectar; reconexão substitui e fecha a conexão antiga.
+- Comando para porta phone-home sem conexão aberta falha na hora com mensagem clara, sem
+  esperar timeout de rede.
+- Aparelho que disca mas não está cadastrado gera aviso no log (1×/hora por SN). Aparelho
+  cadastrado no modo antigo que disca não tem o IP alterado — o IP cadastrado é quem manda ali.
+- Se o IP novo de um aparelho phone-home ainda estiver no cadastro de outro controlador, o log
+  avisa (com DHCP, o servidor discaria para o aparelho errado naquela outra porta).
+- **Segurança.** O aparelho se identifica só pelo SN (está na etiqueta), e a senha de
+  comunicação não autentica ninguém: ela vai em claro dentro de cada comando. Ou seja, qualquer
+  máquina que alcance a porta do servidor pode se dizer uma porta e passaria a receber os
+  comandos dela, inclusive as fotos de face dos cadastros. Por isso:
+  1. **A porta do servidor só pode ser alcançável a partir da rede exclusiva dos aparelhos**
+     (firewall). É a fronteira de confiança real.
+  2. Um SN ativo numa conexão não pode ser tomado por outro IP: a conexão nova é recusada (log
+     `RECUSADA`) até a original ficar em silêncio por até 60 s. O aparelho que reiniciou e pegou
+     IP novo do DHCP entra assim que a conexão antiga silenciar; reconexão do mesmo IP entra na hora.
+  3. Evento de acesso/alarme que chega por phone-home de uma porta que **não** está nesse modo
+     é descartado (não vai para o log de auditoria); a coleta offline recupera os legítimos.
+  4. Toda troca de IP fica na auditoria do controlador (`IpPhoneHome a→b`). Uma troca que ninguém
+     esperava é o sinal de alguém se passando por um aparelho que estava fora do ar.
+
+### O que foi verificado
+Contra as **DLLs reais do SDK** (Core 2.9.0), com um aparelho **simulado** que fala o formato
+de pacote do documento de protocolo (0x7E, SN em ASCII, soma de verificação): o servidor abre a
+porta; o keep-alive identifica o SN e recebe resposta (0x19 0xA0 0xA0) pela mesma conexão; um
+`ReadSN` real sai pela conexão do aparelho e a resposta volta; desconexão, reconexão (a antiga é
+fechada) e conexão muda (derrubada pela varredura) funcionam. Dois comportamentos do SDK
+descobertos nesse teste e já tratados: o evento `ClientOnline` **não dispara** nesta versão (a
+conexão aceita chega por `ConnectorConnectedEvent`), e `CloseConnector` com um detalhe recriado
+pela chave **não fecha** o canal (é preciso `GetConnector(chave).CloseAsync()`). **Não testado
+com um 8190H físico** — o piloto em 1-2 portas é essa validação.
+
+---
+
 ## Integração HTTP com o painel web do controlador (QR real + provisionamento + eventos)
 
 Além do protocolo binário DoNetDrive por TCP (o Gateway/SDK, seções 1-9), o sistema fala com o
@@ -267,14 +344,25 @@ e receber eventos. Todo esse código vive em **`HospitalAccess.Infrastructure/De
   um `AccessLog`. É um **canal alternativo** ao `TransactionMessage` do SDK (seção 2) — útil se o
   push por TCP não funcionar no hardware real. Responde `{"success":0,"msg":"OK"}` (0 = OK).
   Como o firmware não envia cabeçalho de autenticação, a rota é anônima e depende de isolamento
-  de rede (VLAN/firewall) — garantia EXTERNA ao software. Por isso três defesas ficam no código:
+  de rede (VLAN/firewall) — garantia EXTERNA ao software. Por isso quatro defesas ficam no código:
   **teto por IP de origem** (`Device:CallbackRateLimitPerMinute`, padrão 120/min — com IP fixo
   por controlador a partição é por aparelho), **teto de corpo de 4 MB** (o corpo é lido inteiro
-  para memória) e **conferência do IP de origem** contra o `IpAddress` cadastrado do controlador
-  que o evento alega ser (casado por SN). A divergência sempre vira Warning no log; com
-  `Device:RestrictCallbackToKnownIps=true` o evento é recusado com 403. O padrão é só avisar,
-  para não derrubar instalação com NAT/DHCP no meio — ligue depois de confirmar que o aviso não
-  aparece em operação normal.
+  para memória), **conferência do IP de origem** contra o `IpAddress` cadastrado do controlador
+  que o evento alega ser (casado por SN) e **conferência do canal esperado** (`Controller.EventChannel`,
+  ver abaixo). Qualquer divergência sempre vira Warning no log; com `Device:RestrictCallbackToKnownIps=true`
+  (IP) ou `Device:RestrictCallbackToPilotControllers=true` (canal) o evento é recusado com 403. O
+  padrão é só avisar, para não derrubar instalação com NAT/DHCP no meio ou piloto em configuração —
+  ligue depois de confirmar que o aviso não aparece em operação normal.
+- **Canal de eventos por controlador (piloto, 2026-11)** — `Controller.EventChannel` (`Sdk` padrão
+  ou `HttpPhoneHome`) decide só de onde vêm os registros de acesso de UM controlador específico;
+  comando (abrir porta, cadastro de usuário) continua sempre pelo SDK/TCP nos dois casos. Editável
+  na tela de Controladores (bloco avançado). Cada `AccessLog` grava `Source` (`Sdk`/`HttpPhoneHome`),
+  filtrável/exportável na tela de Log de Acessos — é o jeito de comparar perda de evento numa porta
+  que cai muito, com e sem o canal HTTP. **Importante:** trocar o valor aqui NÃO reconfigura o
+  aparelho — ele precisa estar configurado FISICAMENTE/localmente para discar phone-home HTTP
+  para a URL desta API; não há comando no SDK para fazer isso remotamente (`WriteThirdpartyAPI`
+  configura só 3 integrações chinesas fixas, não um endpoint arbitrário — ver
+  [`docs/comparativo-zkbio-melhorias.md` §7.4](docs/comparativo-zkbio-melhorias.md)).
 - **Mapa de erros** — `DeviceErrorCodes` traduz os `errCode` do painel (ex.: `11` =
   `ExpirationDate` fora da faixa) para mensagens legíveis; as falhas viram `DeviceHttpException`
   e o endpoint devolve 502/422 com a causa.
@@ -496,6 +584,17 @@ correção anterior:
   o teto derivado (15 s × 1 × 1,5 = 22,5 s) abandonou 687 uploads para portas VIVAS com o SDK
   ainda transferindo. O teto agora considera a carga (`CommandHardCap`, vazão mínima de 2 KB/s:
   ~104 KB → ~52 s).
+
+**Achados da coleta de 18 a 24/11/2026** (depois das correções acima): o tempo de aparelho caiu
+para a metade (0,183 h por hora), as rajadas sumiram e os 60 cadastros com face do período
+terminaram sincronizados, 45 na primeira tentativa. Três ajustes saíram dela:
+
+- **Sonda única por porta.** Cada worker fazia a sua sonda na mesma porta morta, e até 6 dos 8
+  ficaram parados esperando a vez (2,2 h). Agora quem chega enquanto uma sonda está em andamento
+  recebe o resultado dela.
+- **Timeout do rastro lido antes de executar.** O SDK altera o timeout durante a execução, e todo
+  upload bem-sucedido aparecia com 6000 ms.
+- **Modo manutenção** para porta fora do ar por dias (ver Troubleshooting, item 5).
 
 **Custos e limites**: desligado, nem o registro é montado no caminho do comando. Ligado, a
 gravação é assíncrona (fila em memória + INSERT em lote) — o instrumento não pode virar parte do
@@ -780,6 +879,23 @@ erro — vira timeout do nosso lado). Cheque nesta ordem:
    martelar o aparelho doente; um "Testar conexão" bem-sucedido fecha o circuito na hora. Para
    aparelhos cronicamente lentos, suba o `TimeoutMs` do cadastro (o upload de face já usa piso
    de 15 s).
+   **Porta que vai ficar fora do ar por dias** (à espera de conserto): coloque-a em
+   **modo manutenção** — aba *Manutenção* da página de detalhes, com um motivo opcional. Veja o
+   que acontece em cada caso:
+   - **Pausado sem tocar o aparelho:** monitoramento, coleta de registros, cadastros e remoções.
+     Os cadastros e remoções ficam como pendentes, com a mensagem "Porta em manutenção desde…".
+   - **Continua funcionando:** o health-check por ping/TCP (é como o painel mostra
+     "responde à rede" quando ela volta) e os comandos manuais da tela.
+   - **Fora dos alertas:** a porta não conta como offline e não acende a faixa de pendências.
+   - **Bloqueado:** a resincronização forçada, porque apagaria o aparelho e adiaria todos os
+     reenvios.
+   - **Na saída:** a tabela de grades de horário é reenviada primeiro e tudo o que ficou
+     esperando volta para a fila na hora.
+   - **Depois da saída:** rode a **Auditoria** daquela porta. A remoção de um usuário *excluído*
+     (não só revogado) durante a manutenção não deixa registro para repetir, e a auditoria
+     mostra e remove do aparelho quem não existe mais no sistema.
+   - **Auditoria do sistema:** entrada e saída ficam registradas, com o usuário. Motivo: em
+     nov/2026 o Quarto 9, morto por semanas, consumia sozinho 20% de todo o tempo de comunicação.
 6. **Divergência de cadastro** (auditoria acusa usuários faltando apesar de "Synced"): use o
    botão **"Auditar usuários em todos"** na tela de Controladores para varrer todos os
    aparelhos de uma vez — cada faltante aparece com nome/código e botão **"Resincronizar"**

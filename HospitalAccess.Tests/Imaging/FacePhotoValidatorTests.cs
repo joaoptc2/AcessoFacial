@@ -125,11 +125,14 @@ public class FacePhotoValidatorTests
     public void ImagemQueDeclaraDimensoesGigantes_EhRecusadaSemAlocar()
     {
         var bomba = TestImages.PngDeclaring(30_000, 30_000);
-        var antes = GC.GetTotalAllocatedBytes(precise: true);
+        // Medida da THREAD, não do processo: o contador global somava os testes que rodam em
+        // paralelo (ex.: conversão de imagem) e o teste falhava de vez em quando no CI.
+        var antes = GC.GetAllocatedBytesForCurrentThread();
 
         Assert.False(FacePhotoValidator.TryValidate(bomba, out var erro));
+        var alocado = GC.GetAllocatedBytesForCurrentThread() - antes;
         Assert.Contains("30000x30000", erro);
         Assert.Contains("megapixels", erro);
-        Assert.True(GC.GetTotalAllocatedBytes(precise: true) - antes < 10_000_000, "alocou memória demais para recusar");
+        Assert.True(alocado < 10_000_000, $"alocou memória demais para recusar ({alocado:N0} bytes)");
     }
 }

@@ -26,6 +26,10 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\HospitalAccess.Api\HospitalAccess.Api.csproj" />
+    <!-- Só para os testes conferirem o tipo de conexão que a fábrica monta (phone-home). -->
+    <Reference Include="DoNetDrive.Core">
+      <HintPath>..\HospitalAccess.Gateway\lib\DoNetDrive.Core.dll</HintPath>
+    </Reference>
     <ProjectReference Include="..\HospitalAccess.Application\HospitalAccess.Application.csproj" />
     <ProjectReference Include="..\HospitalAccess.Domain\HospitalAccess.Domain.csproj" />
     <ProjectReference Include="..\HospitalAccess.Gateway\HospitalAccess.Gateway.csproj" />

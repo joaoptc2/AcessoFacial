@@ -14,18 +14,21 @@ namespace HospitalAccess.Gateway.Connections;
 ///
 /// ConnectType.TCPClient confirmado via engenharia reversa do IL de
 /// DoNetDrive.Protocol.dll (enum CommandDetailFactory/ConnectType tem exatamente
-/// 3 membros: TCPClient=0, TCPServerClient=1, UDPClient=2). TCPServerClient é para
-/// quando o CONTROLADOR disca para o nosso software (modo "phone home"); como os 30
-/// controladores são on-premise com IP fixo conhecido, nós discamos para eles, logo
-/// TCPClient é o correto — TestClass.cs só demonstra UDPClient, não copiar isso.
+/// 3 membros: TCPClient=0, TCPServerClient=1, UDPClient=2). TCPClient (o padrão) = nós
+/// discamos para o IP cadastrado. TCPServerClient = o CONTROLADOR discou para o nosso servidor
+/// (modo "phone home", ver <see cref="PhoneHomeSessions"/>): o comando volta pela conexão que
+/// ele abriu, identificada pela chave do canal — o IP cadastrado não é usado para falar com ele.
+/// TestClass.cs só demonstra UDPClient, não copiar isso.
 /// </summary>
 public sealed class ControllerConnectionFactory
 {
     private readonly IDeviceSecretDefaults? _secretDefaults;
+    private readonly PhoneHomeSessions? _phoneHome;
 
-    public ControllerConnectionFactory(IDeviceSecretDefaults? secretDefaults = null)
+    public ControllerConnectionFactory(IDeviceSecretDefaults? secretDefaults = null, PhoneHomeSessions? phoneHome = null)
     {
         _secretDefaults = secretDefaults;
+        _phoneHome = phoneHome;
     }
 
     public INCommandDetail CreateCommandDetail(Controller controller)
@@ -39,13 +42,25 @@ public sealed class ControllerConnectionFactory
                 $"Controlador '{controller.Name}' sem senha de comunicação: defina a senha padrão dos aparelhos " +
                 "na tela de Configurações ou uma senha própria no cadastro do controlador.");
 
+        // Phone-home: o "endereço" do SDK é a chave da conexão que o aparelho abriu (porta 0),
+        // como no demo oficial (FrmMain.GetCommandDetail, modo TCP Server).
+        var (address, port) = (controller.IpAddress, controller.Port);
+        if (controller.ConnectionMode == ControllerConnectionMode.TcpServerClient)
+        {
+            var session = _phoneHome?.Get(controller.SerialNumber)
+                ?? throw new DeviceCommandException(
+                    $"O controlador '{controller.Name}' (SN {controller.SerialNumber}) está no modo 'aparelho chama o servidor' " +
+                    "e não há conexão dele aberta agora — confira energia/rede e se o modo cliente TCP do aparelho aponta para este servidor.");
+            (address, port) = (session.ConnectionKey, 0);
+        }
+
         INCommandDetail cmdDtl;
         try
         {
             cmdDtl = CommandDetailFactory.CreateDetail(
                 MapConnectType(controller.ConnectionMode),
-                controller.IpAddress,
-                controller.Port,
+                address,
+                port,
                 CommandDetailFactory.ControllerType.A33_Face,
                 controller.SerialNumber,
                 password);
@@ -64,6 +79,25 @@ public sealed class ControllerConnectionFactory
 
         cmdDtl.Timeout = controller.TimeoutMs;
         cmdDtl.RestartCount = controller.RestartCount;
+        return cmdDtl;
+    }
+
+    /// <summary>
+    /// Detalhe para responder ao keep-alive/teste de conexão de uma conexão phone-home que ainda
+    /// pode não pertencer a nenhum controlador cadastrado. Senha "FFFFFFFF", como o demo oficial
+    /// (FrmMain.SendCallblack) — é uma resposta, o aparelho não a confere.
+    /// </summary>
+    public INCommandDetail CreatePhoneHomeReplyDetail(string connectionKey, string serialNumber)
+    {
+        var cmdDtl = CommandDetailFactory.CreateDetail(
+            CommandDetailFactory.ConnectType.TCPServerClient,
+            connectionKey,
+            0,
+            CommandDetailFactory.ControllerType.A33_Face,
+            serialNumber,
+            "FFFFFFFF");
+        cmdDtl.Timeout = 3000;
+        cmdDtl.RestartCount = 1;
         return cmdDtl;
     }
 

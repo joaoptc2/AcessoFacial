@@ -19,9 +19,11 @@ public enum ControllerConnectionMode
 
     /// <summary>
     /// O controlador disca para o nosso servidor TCP (modo "phone home"; SDK:
-    /// <c>TCPServerClient</c>). Exige que o controlador esteja configurado com o IP/porta
-    /// do servidor (ver <c>WriteNetworkSettings</c>) e que o servidor esteja escutando.
-    /// É o modo que o protocolo descreve para push em tempo real ao servidor configurado.
+    /// <c>TCPServerClient</c>) e os comandos voltam pela conexão que ele abriu — o IP
+    /// cadastrado acompanha a conexão, o que permite DHCP. Exige PhoneHome:Enabled no servidor e
+    /// o aparelho no modo cliente TCP apontando para ele: use "Ativar" na aba Rede, que
+    /// configura o aparelho e só troca para este modo depois que a conexão chega (README,
+    /// seção "Aparelho chama o servidor").
     /// </summary>
     TcpServerClient = 1,
 

@@ -38,6 +38,10 @@ using SystemTransaction = DoNetDrive.Protocol.Fingerprint.Data.Transaction.Syste
 // Door8800 (o comando ReadTransactionDatabase em si é o do Fingerprint, já importado acima).
 using TxDbType = DoNetDrive.Protocol.Door.Door8800.Transaction.e_TransactionDatabaseType;
 using ReadTxDbResult = DoNetDrive.Protocol.Door.Door8800.Transaction.ReadTransactionDatabase_Result;
+using TCPServerDetail = DoNetDrive.Core.Connector.TCPServer.TCPServerDetail;
+using TCPServerClientDetail = DoNetDrive.Core.Connector.TCPServer.Client.TCPServerClientDetail;
+using WriteKeepAliveInterval = DoNetDrive.Protocol.Door.Door8800.SystemParameter.KeepAliveInterval.WriteKeepAliveInterval;
+using WriteKeepAliveInterval_Parameter = DoNetDrive.Protocol.Door.Door8800.SystemParameter.KeepAliveInterval.WriteKeepAliveInterval_Parameter;
 
 namespace HospitalAccess.Gateway;
 
@@ -88,6 +92,9 @@ public sealed class DoNetDriveGateway : IDeviceGateway, IDisposable
     /// </summary>
     private readonly ConcurrentDictionary<Guid, ControllerCircuitBreaker> _circuitBreakers = new();
 
+    /// <summary>Sonda de prova de vida em andamento por controlador (ver <see cref="ProbeControllerAsync"/>).</summary>
+    private readonly SharedInFlight<Guid, bool> _probes = new();
+
     /// <summary>
     /// Quantos comandos esperam a vez em cada controlador. O SemaphoreSlim não expõe a fila, e
     /// essa é justamente a informação que separa "o aparelho é lento" de "a fila é nossa".
@@ -99,14 +106,28 @@ public sealed class DoNetDriveGateway : IDeviceGateway, IDisposable
 
     private readonly ILogger<DoNetDriveGateway> _logger;
 
+    /// <summary>Conexões abertas PELOS aparelhos no servidor phone-home (compartilhado com a fábrica de conexões).</summary>
+    private readonly PhoneHomeSessions _phoneHome;
+    private volatile bool _phoneHomeServerRunning;
+    private TaskCompletionSource<bool>? _phoneHomeBind;
+    /// <summary>SN ativo há menos que isto numa conexão não pode ser tomado por outro IP (ver OnPhoneHomeMessage).</summary>
+    private TimeSpan _phoneHomeTakeoverGuard = TimeSpan.FromSeconds(60);
+    private readonly CancellationTokenSource _phoneHomeSweep = new();
+
     public DoNetDriveGateway(ControllerConnectionFactory connections, TimeZoneInfo deviceTimeZone,
-        ILogger<DoNetDriveGateway> logger)
+        ILogger<DoNetDriveGateway> logger, PhoneHomeSessions? phoneHome = null)
     {
         _connections = connections;
         _deviceTimeZone = deviceTimeZone;
         _logger = logger;
+        _phoneHome = phoneHome ?? new PhoneHomeSessions();
         _allocator = ConnectorAllocator.GetAllocator();
         _allocator.TransactionMessage += OnTransactionMessage;
+        _allocator.ClientOnline += OnPhoneHomeClientOnline;
+        _allocator.ClientOffline += OnPhoneHomeClientOffline;
+        _allocator.ConnectorConnectedEvent += OnConnectorConnected;
+        _allocator.ConnectorClosedEvent += OnConnectorClosed;
+        _allocator.ConnectorErrorEvent += OnConnectorError;
     }
 
     /// <summary>
@@ -198,6 +219,12 @@ public sealed class DoNetDriveGateway : IDeviceGateway, IDisposable
         var queueWaitMs = 0;
         var queueDepth = 0;
 
+        // Timeout e tentativas EFETIVOS, lidos ANTES de executar: o SDK altera o CommandDetail
+        // durante a execução. Lidos no fim, como antes, todo upload de face bem-sucedido aparecia
+        // no rastro de nov/2026 com 6000 ms (e os que falhavam com os 15000 pedidos).
+        var effectiveTimeoutMs = cmd.CommandDetail?.Timeout ?? controller.TimeoutMs;
+        var effectiveRetries = cmd.CommandDetail?.RestartCount ?? controller.RestartCount;
+
         void Trace(string outcome, string? error)
         {
             if (!tracing) return;
@@ -208,13 +235,9 @@ public sealed class DoNetDriveGateway : IDeviceGateway, IDisposable
                 (int)Math.Min(int.MaxValue, (clock?.ElapsedMilliseconds ?? 0) - queueWaitMs),
                 queueDepth, outcome,
                 error is { Length: > 300 } ? error[..300] : error,
-                // O timeout e as tentativas EFETIVOS do comando, não os do cadastro do aparelho:
-                // o upload de face sobe o timeout para 15 s e as tentativas para 1, e o rastro
-                // de nov/2026 registrava 3000 × 3 nele — o que escondeu por que o teto era 22,5 s.
-                payloadBytes,
-                cmd.CommandDetail?.Timeout ?? controller.TimeoutMs,
-                cmd.CommandDetail?.RestartCount ?? controller.RestartCount,
-                userCode));
+                // Os do comando, não os do cadastro do aparelho: o upload de face sobe o timeout
+                // para 15 s e as tentativas para 1.
+                payloadBytes, effectiveTimeoutMs, effectiveRetries, userCode));
         }
 
         // Disjuntor: aparelho em cooldown (falhas consecutivas de protocolo) → falha rápida SEM
@@ -295,6 +318,9 @@ public sealed class DoNetDriveGateway : IDeviceGateway, IDisposable
         {
             try
             {
+                // Teto calculado ANTES de entregar o comando ao SDK, que altera o CommandDetail
+                // durante a execução (ver effectiveTimeoutMs).
+                var capDoComando = HardCapFor(cmd, payloadBytes);
                 var commandTask = _allocator.AddCommandAsync(cmd);
 
                 // Teto DURO independente do timeout interno do SDK: se a promessa nunca completar,
@@ -304,7 +330,6 @@ public sealed class DoNetDriveGateway : IDeviceGateway, IDisposable
                 // comando bem-sucedido deixava um Task.Delay de 3 min vivo até disparar sozinho —
                 // com health-check e fila sobre 30 aparelhos, uma população constante de timers.
                 using var hardCap = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                var capDoComando = HardCapFor(cmd, payloadBytes);
                 var timeoutTask = Task.Delay(capDoComando, hardCap.Token);
                 var finished = await Task.WhenAny(commandTask, timeoutTask);
                 hardCap.Cancel();
@@ -576,6 +601,17 @@ public sealed class DoNetDriveGateway : IDeviceGateway, IDisposable
     {
         var cmd = new AlarmNs.SendFireAlarm.WriteSendFireAlarm(_connections.CreateCommandDetail(controller));
         await RunAsync(cmd, "SendFireAlarm", controller, ct: ct);
+    }
+
+    /// <summary>
+    /// Reinicia o controlador agora (comando RequireRestart do SDK). O aparelho fica fora do ar
+    /// por um tempo (reboot físico) — qualquer comando enviado nessa janela falha normalmente e
+    /// o disjuntor por controlador cuida do backoff. Não validado contra hardware real.
+    /// </summary>
+    public async Task RebootAsync(Controller controller, CancellationToken ct = default)
+    {
+        var cmd = new RequireRestart(_connections.CreateCommandDetail(controller));
+        await RunAsync(cmd, "RequireRestart", controller, ct: ct);
     }
 
     /// <summary>
@@ -1025,7 +1061,9 @@ public sealed class DoNetDriveGateway : IDeviceGateway, IDisposable
     {
         var cmdDtl = _connections.CreateCommandDetail(controller);
 
-        _allocator.OpenForciblyConnect(cmdDtl.Connector);
+        // Phone-home: a conexão já existe (foi o aparelho que abriu) — não há o que discar.
+        if (controller.ConnectionMode != ControllerConnectionMode.TcpServerClient)
+            _allocator.OpenForciblyConnect(cmdDtl.Connector);
         var connector = _allocator.GetConnector(cmdDtl.Connector);
         if (connector is not null)
         {
@@ -1050,13 +1088,23 @@ public sealed class DoNetDriveGateway : IDeviceGateway, IDisposable
         return cmd.WatchState == 1;
     }
 
-    public async Task<bool> ProbeControllerAsync(Controller controller, CancellationToken ct = default)
+    /// <remarks>
+    /// Uma sonda por porta de cada vez: quem pede enquanto outra está em andamento recebe o
+    /// resultado dela (<see cref="SharedInFlight{TKey, TResult}"/>). Sem isso, os workers da
+    /// sincronização enfileiravam sondas na mesma porta morta e ficavam parados esperando a vez
+    /// só para serem recusados pelo disjuntor que a primeira acabara de reabrir.
+    /// </remarks>
+    public Task<bool> ProbeControllerAsync(Controller controller, CancellationToken ct = default) =>
+        _probes.RunAsync(controller.Id, () => ProbeOnceAsync(controller, ct), ct);
+
+    private async Task<bool> ProbeOnceAsync(Controller controller, CancellationToken ct)
     {
         // ReadWatchState: só lê, não muda nada no aparelho, e é o comando mais barato medido.
         // Nome de operação próprio para o rastro distinguir a sonda do monitoramento.
-        var cmd = new ReadWatchState(_connections.CreateCommandDetail(controller));
         try
         {
+            // Dentro do try: porta phone-home sem conexão aberta é recusada já aqui.
+            var cmd = new ReadWatchState(_connections.CreateCommandDetail(controller));
             await RunAsync(cmd, "SondaProvaDeVida", controller, ct: ct);
             return true;
         }
@@ -1146,6 +1194,12 @@ public sealed class DoNetDriveGateway : IDeviceGateway, IDisposable
     {
         if (eventData is not Door8800Transaction transaction) return;
 
+        // Conexão phone-home recusada (SN ativo em outro IP): nada dela é aproveitado — nem
+        // presença, nem evento de acesso, que iria parar no log de auditoria.
+        var viaPhoneHome = connectorDetail is TCPServerClientDetail;
+        if (connectorDetail is TCPServerClientDetail serverClient && !OnPhoneHomeMessage(serverClient, transaction))
+            return;
+
         // Qualquer push (evento, keep-alive 0x22, teste 0xA0) prova que o aparelho está vivo —
         // alimenta a sonda de presença. Só push de EVENTO (1–4) prova monitoramento ativo.
         _lastPushUtc[transaction.SN] = DateTime.UtcNow;
@@ -1157,22 +1211,24 @@ public sealed class DoNetDriveGateway : IDeviceGateway, IDisposable
         if (connector is not null && !connector.IsForciblyConnect())
             connector.OpenForciblyConnect();
 
+
         var inner = transaction.EventData;
 
         switch (transaction.CmdIndex)
         {
             case 1: // registro de autenticação (cartão/face/QR)
                 if (inner is CardTransaction card)
-                    EmitAccessEvent(transaction.SN, card);
+                    EmitAccessEvent(transaction.SN, card, viaPhoneHome);
                 break;
 
             case 3: // log de sistema — inclui os alarmes (protocolo §9.4)
                 if (inner is SystemTransaction system)
-                    EmitAlarmFromSystemLog(transaction.SN, system);
+                    EmitAlarmFromSystemLog(transaction.SN, system, viaPhoneHome);
                 break;
 
             case 0xA0: // teste de conexão: responder com SendConnectTestResponse para o device nos considerar online
-                RespondConnectTest(transaction.SN);
+                // Na conexão phone-home a resposta já saiu em OnPhoneHomeMessage, pela própria conexão.
+                if (!viaPhoneHome) RespondConnectTest(transaction.SN);
                 break;
 
             // CmdIndex 2 (sensor de porta) e 4 (temperatura) e 0x22 (keep-alive) não geram
@@ -1180,12 +1236,13 @@ public sealed class DoNetDriveGateway : IDeviceGateway, IDisposable
         }
     }
 
-    private void EmitAccessEvent(string serialNumber, CardTransaction card) =>
-        AccessEventReceived?.Invoke(this, BuildAccessEvent(serialNumber, card));
+    private void EmitAccessEvent(string serialNumber, CardTransaction card, bool viaPhoneHome) =>
+        AccessEventReceived?.Invoke(this, BuildAccessEvent(serialNumber, card, viaPhoneHome));
 
-    private DeviceAccessEvent BuildAccessEvent(string serialNumber, CardTransaction card) => new()
+    private DeviceAccessEvent BuildAccessEvent(string serialNumber, CardTransaction card, bool viaPhoneHome = false) => new()
     {
         ControllerSerialNumber = serialNumber,
+        ViaPhoneHome = viaPhoneHome,
         TimestampUtc = FromDeviceWallClock(card.TransactionDate),
         UserCode = card.UserCode,
         RecordSerialNumber = card.RecordSerialNumber,
@@ -1200,7 +1257,7 @@ public sealed class DoNetDriveGateway : IDeviceGateway, IDisposable
         Granted = TransactionCodeClassifier.IsAccessGranted(card.TransactionCode),
     };
 
-    private void EmitAlarmFromSystemLog(string serialNumber, SystemTransaction system)
+    private void EmitAlarmFromSystemLog(string serialNumber, SystemTransaction system, bool viaPhoneHome)
     {
         var raw = system.TransactionCode;
         if (!TransactionCodeClassifier.TryMapSystemAlarm(raw, out var kind, out var cleared))
@@ -1209,6 +1266,7 @@ public sealed class DoNetDriveGateway : IDeviceGateway, IDisposable
         AlarmEventReceived?.Invoke(this, new DeviceAlarmEvent
         {
             ControllerSerialNumber = serialNumber,
+            ViaPhoneHome = viaPhoneHome,
             TimestampUtc = FromDeviceWallClock(system.TransactionDate),
             Kind = kind,
             RawEventCode = raw,
@@ -1225,9 +1283,252 @@ public sealed class DoNetDriveGateway : IDeviceGateway, IDisposable
             .ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
     }
 
+    // ----------------------------------------------------------------------------------
+    // Phone-home: o APARELHO disca para o nosso servidor TCP (modo cliente "TCP Client" do
+    // protocolo, 0x01 0x30). Com DHCP o IP do aparelho muda a cada reinício (MAC aleatório);
+    // aqui ele deixa de importar: o aparelho se identifica pelo SN no primeiro pacote e o
+    // comando volta pela própria conexão. Segue o modo "TCP Server" do demo oficial
+    // (FrmMain.BeginTCPServer / MAllocator_ClientOnline / SendCallblack). Não validado contra
+    // hardware real.
+    // ----------------------------------------------------------------------------------
+
+    public bool IsPhoneHomeServerRunning => _phoneHomeServerRunning;
+
+    public PhoneHomeSession? GetPhoneHomeSession(string serialNumber) => _phoneHome.Get(serialNumber);
+
+    public event EventHandler<PhoneHomeContact>? PhoneHomeContactReceived;
+
+    public async Task<bool> StartPhoneHomeServerAsync(string listenAddress, int port, TimeSpan idleTimeout, CancellationToken ct = default)
+    {
+        if (_phoneHomeServerRunning) return true;
+        _phoneHomeTakeoverGuard = TimeSpan.FromSeconds(Math.Min(60, idleTimeout.TotalSeconds));
+
+        // O SDK confirma o bind por evento (ConnectorConnectedEvent/ConnectorErrorEvent do tipo TCPServer).
+        var bind = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _phoneHomeBind = bind;
+        try
+        {
+            _allocator.OpenConnector(new TCPServerDetail(listenAddress, port));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Phone-home: não foi possível abrir o servidor TCP em {Addr}:{Port}.", listenAddress, port);
+            return false;
+        }
+
+        var done = await Task.WhenAny(bind.Task, Task.Delay(TimeSpan.FromSeconds(10), ct));
+        _phoneHomeServerRunning = done == bind.Task && bind.Task.Result;
+        if (!_phoneHomeServerRunning) return false;
+
+        _ = Task.Run(() => SweepIdlePhoneHomeAsync(idleTimeout, _phoneHomeSweep.Token));
+        return true;
+    }
+
+    private void OnConnectorConnected(object? sender, INConnectorDetail detail)
+    {
+        var type = detail.GetTypeName();
+        if (type == ConnectorType.TCPServer)
+        {
+            _phoneHomeBind?.TrySetResult(true);
+        }
+        else if (type == ConnectorType.TCPServerClient)
+        {
+            // Nesta versão do SDK (Core 2.9) a conexão aceita chega por AQUI, não por ClientOnline
+            // (verificado: ClientOnline não dispara) — mesmo caminho do demo, que liga os handlers
+            // no ConnectorConnectedEvent.
+            var connector = sender as INConnector ?? _allocator.GetConnector(detail);
+            if (connector is not null) AttachPhoneHomeHandler(connector, detail.GetKey());
+        }
+    }
+
+    private void OnConnectorError(object? sender, INConnectorDetail detail)
+    {
+        if (detail.GetTypeName() == ConnectorType.TCPServer) _phoneHomeBind?.TrySetResult(false);
+    }
+
+    private void OnConnectorClosed(object? sender, INConnectorDetail detail)
+    {
+        var type = detail.GetTypeName();
+        if (type == ConnectorType.TCPServer)
+        {
+            _phoneHomeBind?.TrySetResult(false);
+            if (_phoneHomeServerRunning)
+                _logger.LogError("Phone-home: o servidor TCP foi fechado — os aparelhos nesse modo ficam sem comunicação até o serviço reiniciar.");
+            _phoneHomeServerRunning = false;
+        }
+        else if (type == ConnectorType.TCPServerClient)
+        {
+            ForgetPhoneHomeConnection(detail.GetKey());
+        }
+    }
+
+    private void OnPhoneHomeClientOnline(object? sender, ServerEventArgs e)
+    {
+        // Mantido para versões do SDK que disparem ClientOnline (o demo trata os dois eventos).
+        if (sender is INConnector connector && connector.GetConnectorType() == ConnectorType.TCPServerClient)
+            AttachPhoneHomeHandler(connector, e.ClientKey);
+    }
+
+    private void AttachPhoneHomeHandler(INConnector connector, string connectionKey)
+    {
+        // Sem o handler, os pacotes do aparelho (keep-alive, eventos) não são decodificados e ele
+        // nunca se identifica. Remove antes: adicionar duas vezes duplicaria cada evento.
+        connector.RemoveRequestHandle(typeof(Door8800RequestHandle));
+        connector.AddRequestHandle(new Door8800RequestHandle(UnpooledByteBufferAllocator.Default, RequestHandleFactory));
+        _logger.LogInformation("Phone-home: conexão recebida ({Key}) — aguardando o aparelho se identificar.", connectionKey);
+    }
+
+    private void OnPhoneHomeClientOffline(object? sender, ServerEventArgs e)
+    {
+        if (sender is INConnector connector && connector.GetConnectorType() == ConnectorType.TCPServerClient)
+            ForgetPhoneHomeConnection(connector.GetKey());
+    }
+
+    private void ForgetPhoneHomeConnection(string connectionKey)
+    {
+        foreach (var sn in _phoneHome.RemoveByConnection(connectionKey))
+            _logger.LogWarning("Phone-home: o aparelho SN {Sn} desconectou.", sn);
+    }
+
+    /// <summary>Registra a conexão do aparelho e responde ao keep-alive. Devolve false se a mensagem foi recusada.</summary>
+    private bool OnPhoneHomeMessage(TCPServerClientDetail detail, Door8800Transaction transaction)
+    {
+        var key = detail.GetKey();
+        var remoteIp = detail.Remote.Addr;
+        var now = DateTime.UtcNow;
+
+        // Trava contra sequestro: qualquer máquina na rede dos aparelhos pode conectar e dizer um
+        // SN (está na etiqueta) — e passaria a receber os comandos da porta, inclusive as fotos de
+        // face. Enquanto o SN estiver ATIVO numa conexão de outro IP, a nova é recusada. Aparelho
+        // que reiniciou e pegou IP novo do DHCP é aceito assim que a conexão antiga silenciar.
+        var current = _phoneHome.Get(transaction.SN);
+        if (current is not null && current.ConnectionKey != key && current.RemoteIp != remoteIp
+            && now - current.LastSeenUtc < _phoneHomeTakeoverGuard)
+        {
+            _logger.LogWarning(
+                "Phone-home: conexão de {NewIp} alegando ser o SN {Sn} RECUSADA — esse SN está ativo agora a partir de {Ip}. " +
+                "Se for o próprio aparelho com IP novo, ele será aceito em até {Guard}s; se não, há algo na rede dos aparelhos se passando por ele.",
+                remoteIp, transaction.SN, current.RemoteIp, (int)_phoneHomeTakeoverGuard.TotalSeconds);
+            ClosePhoneHomeConnection(key);
+            return false;
+        }
+
+        var previous = _phoneHome.Touch(transaction.SN, key, remoteIp, now);
+
+        // Keep-alive e teste de conexão pedem resposta, senão o aparelho considera o servidor
+        // fora e reconecta (demo oficial responde aos dois).
+        if (transaction.CmdIndex is 0x22 or 0xA0)
+        {
+            var reply = new SendConnectTestResponse(_connections.CreatePhoneHomeReplyDetail(key, transaction.SN));
+            _ = _allocator.AddCommandAsync(reply)
+                .ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        }
+
+        var newConnection = previous is null || previous.ConnectionKey != key;
+        if (!newConnection && previous!.RemoteIp == remoteIp) return true;
+
+        // O aparelho reconectou: a conexão antiga (meio-aberta após queda) não serve mais.
+        if (previous is not null && previous.ConnectionKey != key)
+            ClosePhoneHomeConnection(previous.ConnectionKey);
+
+        _logger.LogInformation("Phone-home: aparelho SN {Sn} conectado a partir de {Ip}.", transaction.SN, remoteIp);
+        PhoneHomeContactReceived?.Invoke(this, new PhoneHomeContact(transaction.SN, remoteIp, newConnection));
+        return true;
+    }
+
+    /// <summary>
+    /// Fecha uma conexão aceita pela chave. CloseConnector com um detalhe recriado a partir da
+    /// chave NÃO acha o canal nesta versão do SDK (verificado: a conexão continuava aberta) —
+    /// por isso busca o canal pela chave e fecha o socket dele.
+    /// </summary>
+    private void ClosePhoneHomeConnection(string connectionKey)
+    {
+        var connector = _allocator.GetConnector(connectionKey);
+        if (connector is null) return;
+        _ = connector.CloseAsync().ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+    }
+
+    private async Task SweepIdlePhoneHomeAsync(TimeSpan idleTimeout, CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                foreach (var session in _phoneHome.Idle(DateTime.UtcNow, idleTimeout))
+                {
+                    _logger.LogWarning(
+                        "Phone-home: o aparelho SN {Sn} ({Ip}) está sem enviar nada há mais de {Idle}s — derrubando a conexão para ele reconectar.",
+                        session.SerialNumber, session.RemoteIp, (int)idleTimeout.TotalSeconds);
+                    _phoneHome.RemoveByConnection(session.ConnectionKey);
+                    ClosePhoneHomeConnection(session.ConnectionKey);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // desligamento
+        }
+    }
+
+    public async Task<int> ConfigurePhoneHomeClientAsync(Controller controller, string serverIp, int serverPort, int keepaliveSeconds, CancellationToken ct = default)
+    {
+        // Ordem: o que não mexe na rede primeiro. Se o aparelho reiniciar a interface ao gravar
+        // o bloco de rede, keep-alive e modo cliente já estão salvos e ele disca sozinho na volta.
+        await RunAsync(new WriteKeepAliveInterval(_connections.CreateCommandDetail(controller),
+            new WriteKeepAliveInterval_Parameter((ushort)Math.Clamp(keepaliveSeconds, 5, 3600))),
+            "WriteKeepAliveInterval", controller, ct: ct);
+
+        await RunAsync(new WriteClientWorkMode(_connections.CreateCommandDetail(controller),
+            new WriteClientWorkMode_Parameter(2)), "WriteClientWorkMode", controller, ct: ct);
+
+        // IP/porta do servidor ficam no bloco de rede; o IP/DHCP do PRÓPRIO aparelho é mantido
+        // como está — trocar isso é um passo separado, depois que a conexão phone-home provar
+        // que funciona. ServerAddr (domínio) vazio: se preenchido, o aparelho o resolveria e
+        // sobrescreveria o IP do servidor.
+        var network = await ReadNetworkSettingsAsync(controller, ct);
+        await WriteNetworkSettingsAsync(controller,
+            network with { ServerIp = serverIp, ServerPort = serverPort, ServerAddr = string.Empty }, ct);
+
+        // Só um empurrão: quem prova a configuração é a conexão chegar ao servidor.
+        try
+        {
+            var connect = await RunAsync<RequireConnectServer_Result>(
+                new RequireConnectServer(_connections.CreateCommandDetail(controller)), "RequireConnectServer", controller, ct: ct);
+            return connect.ResultStatus;
+        }
+        catch (DeviceCommandException ex)
+        {
+            _logger.LogInformation(ex, "Phone-home: o pedido de conexão imediata ao {Controller} não teve resposta — ele deve discar sozinho no próximo ciclo.", controller.Name);
+            return 0;
+        }
+    }
+
+    public async Task DisablePhoneHomeClientAsync(Controller controller, CancellationToken ct = default)
+    {
+        await RunAsync(new WriteClientWorkMode(_connections.CreateCommandDetail(controller),
+            new WriteClientWorkMode_Parameter(0)), "WriteClientWorkMode", controller, ct: ct);
+    }
+
+    public async Task<PhoneHomeClientStatus> ReadPhoneHomeClientStatusAsync(Controller controller, CancellationToken ct = default)
+    {
+        var result = await RunAsync<ReadClientStatus_Result>(
+            new ReadClientStatus(_connections.CreateCommandDetail(controller)), "ReadClientStatus", controller, ct: ct);
+        // O horário do último keep-alive vem no relógio local do aparelho; DateTime.MinValue = nunca.
+        DateTime? lastKeepalive = result.LastKeepaliveTime.Year > 2000 ? FromDeviceWallClock(result.LastKeepaliveTime) : null;
+        return new PhoneHomeClientStatus(result.ClientModel, result.ServerIP ?? string.Empty, lastKeepalive, result.ConnectStatus);
+    }
+
     public void Dispose()
     {
+        _phoneHomeSweep.Cancel();
+        _phoneHomeSweep.Dispose();
         _allocator.TransactionMessage -= OnTransactionMessage;
+        _allocator.ClientOnline -= OnPhoneHomeClientOnline;
+        _allocator.ClientOffline -= OnPhoneHomeClientOffline;
+        _allocator.ConnectorConnectedEvent -= OnConnectorConnected;
+        _allocator.ConnectorClosedEvent -= OnConnectorClosed;
+        _allocator.ConnectorErrorEvent -= OnConnectorError;
         _allocator.Dispose();
     }
 }

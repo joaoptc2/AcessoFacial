@@ -117,7 +117,7 @@ public sealed class AccessEventRecorder : BackgroundService
 
         try
         {
-            await InsertNewEventsAsync(db, batch, ct);
+            await InsertNewEventsAsync(db, batch, _logger, ct);
         }
         catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
         {
@@ -126,17 +126,27 @@ public sealed class AccessEventRecorder : BackgroundService
             // rejeitou. Sem este retry, a colisão de UM registro derrubava o lote inteiro
             // (até 50 eventos). Re-consulta a dedup e regrava só o que ainda falta.
             db.ChangeTracker.Clear();
-            await InsertNewEventsAsync(db, batch, ct);
+            await InsertNewEventsAsync(db, batch, _logger, ct);
         }
     }
 
-    private static async Task InsertNewEventsAsync(AccessDbContext db, List<DeviceAccessEvent> batch, CancellationToken ct)
+    private static async Task InsertNewEventsAsync(AccessDbContext db, List<DeviceAccessEvent> batch, ILogger logger, CancellationToken ct)
     {
         var serialNumbers = batch.Select(e => e.ControllerSerialNumber).Distinct().ToList();
         var controllers = await db.Controllers
             .Where(c => serialNumbers.Contains(c.SerialNumber))
-            .Select(c => new { c.SerialNumber, c.Id, c.Name })
+            .Select(c => new { c.SerialNumber, c.Id, c.Name, c.ConnectionMode })
             .ToDictionaryAsync(c => c.SerialNumber, ct);
+
+        var rejected = batch.Where(e => !PhoneHomeRules.AcceptsPushedEvent(e.ViaPhoneHome,
+            controllers.TryGetValue(e.ControllerSerialNumber, out var c) ? c.ConnectionMode : null)).ToList();
+        if (rejected.Count > 0)
+        {
+            logger.LogWarning(
+                "{Count} evento(s) de acesso descartado(s): chegaram por conexão phone-home alegando ser de {Sns}, que não está(ão) nesse modo.",
+                rejected.Count, string.Join(", ", rejected.Select(e => e.ControllerSerialNumber).Distinct()));
+            batch = batch.Except(rejected).ToList();
+        }
 
         // Deduplicação: um mesmo registro do controlador pode chegar pelo push E pela coleta
         // offline. Uma query única cobre o lote inteiro (antes: 2-3 queries POR evento).
@@ -181,6 +191,7 @@ public sealed class AccessEventRecorder : BackgroundService
                 RawEventCode = e.RawEventCode,
                 Direction = e.Direction,
                 Granted = e.Granted,
+                Source = Domain.Enums.EventChannel.Sdk,
             });
             added++;
         }

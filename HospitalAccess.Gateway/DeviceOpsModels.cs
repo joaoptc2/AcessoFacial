@@ -15,6 +15,19 @@ public sealed record ControllerNetworkInfo(
     bool AutoIp);
 
 /// <summary>
+/// Um aparelho falou conosco por uma conexão que ELE abriu (phone-home). Disparado na primeira
+/// mensagem de uma conexão nova ou quando o IP de origem muda — não a cada keep-alive.
+/// </summary>
+public sealed record PhoneHomeContact(string SerialNumber, string RemoteIp, bool NewConnection);
+
+/// <summary>
+/// Estado do modo cliente do aparelho, como ele mesmo reporta (protocolo 0x01 0x30 0x05).
+/// ClientMode: 0 desligado, 1 UDP, 2 TCP Client, 3 TCP+TLS, 4/5 MQTT. ConnectStatus: 0 não
+/// conectado, 1 conectado, 2 UDP (sem estado), 255 desligado.
+/// </summary>
+public sealed record PhoneHomeClientStatus(int ClientMode, string ServerIp, DateTime? LastKeepaliveUtc, int ConnectStatus);
+
+/// <summary>
 /// Um controlador encontrado por varredura UDP na rede local (Apêndices 3/5). O MAC vem no
 /// mesmo bloco de resposta (137 B do "IP Parameter") — atenção: nos 8190H ele é ALEATÓRIO e
 /// muda a cada reinício, então serve para conferência pontual, não para reserva DHCP.

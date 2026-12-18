@@ -21,6 +21,8 @@ public record CreateControllerRequest(
     string? CommunicationPassword = null, bool SupportsWaitRepeatMessage = false,
     ControllerConnectionMode ConnectionMode = ControllerConnectionMode.TcpClient,
     string? ApiBaseUrl = null, string? ApiPassword = null,
+    // Qual canal captura os eventos de acesso deste controlador — ver EventChannel.
+    EventChannel EventChannel = EventChannel.Sdk,
     // Slug do quarto no Home Assistant (gestão de leitos). Vazio = sem integração HA.
     string? HomeAssistantRoomId = null,
     // Este controlador é um quarto/leito? Só os marcados aparecem na Gestão de Leitos.
@@ -39,6 +41,8 @@ public record UpdateControllerRequest(
     int TimeoutMs, int RestartCount,
     ControllerConnectionMode ConnectionMode = ControllerConnectionMode.TcpClient,
     string? ApiBaseUrl = null, string? ApiPassword = null,
+    // Qual canal captura os eventos de acesso deste controlador — ver EventChannel.
+    EventChannel EventChannel = EventChannel.Sdk,
     string? HomeAssistantRoomId = null,
     bool IsRoom = false,
     string? TvIpAddress = null,
@@ -79,6 +83,7 @@ public sealed class ControllersController : ControllerEndpointBase
                 c.Id, c.Name, c.IpAddress, c.Port, c.SerialNumber, c.SupportsWaitRepeatMessage,
                 c.TimeoutMs, c.RestartCount, c.IsRoom,
                 UserCount = c.Permissions.Count,
+                c.MaintenanceSinceUtc, c.MaintenanceNote,
             })
             .ToListAsync(ct);
         return Ok(controllers);
@@ -118,7 +123,7 @@ public sealed class ControllersController : ControllerEndpointBase
 
         var rows = await Db.Controllers.AsNoTracking()
             .OrderBy(c => c.Name)
-            .Select(c => new { c.Id, c.Name, c.IpAddress, c.LastSeenUtc, c.LastReachError })
+            .Select(c => new { c.Id, c.Name, c.IpAddress, c.LastSeenUtc, c.LastReachError, c.EventChannel, c.MaintenanceSinceUtc, c.MaintenanceNote })
             .ToListAsync(ct);
 
         var controllers = rows.Select(c => new
@@ -126,9 +131,14 @@ public sealed class ControllersController : ControllerEndpointBase
             c.Id,
             c.Name,
             c.IpAddress,
+            c.EventChannel,
             c.LastSeenUtc,
             c.LastReachError,
             Online = c.LastSeenUtc != null && c.LastSeenUtc >= onlineThreshold,
+            // Em manutenção: fora do alerta de offline (estar parada é o esperado), mas o Online
+            // continua valendo — é como a tela mostra que ela voltou a responder à rede.
+            c.MaintenanceSinceUtc,
+            c.MaintenanceNote,
             PendingSync = pendingByController.TryGetValue(c.Id, out var p) ? p.Count : 0,
             AwaitingManualSync = pendingByController.TryGetValue(c.Id, out var m) ? m.AwaitingManual : 0,
             ActiveAlarms = alarmsByController.GetValueOrDefault(c.Id),
@@ -142,7 +152,8 @@ public sealed class ControllersController : ControllerEndpointBase
             generatedAtUtc = now,
             total = controllers.Count,
             online = controllers.Count(c => c.Online),
-            offline = controllers.Count(c => !c.Online),
+            offline = controllers.Count(c => !c.Online && c.MaintenanceSinceUtc == null),
+            maintenance = controllers.Count(c => c.MaintenanceSinceUtc != null),
             // Snapshot do boot (custo zero por request): não-vazio = o deploy esqueceu de
             // aplicar migration — o StatusBanner mostra a faixa vermelha com a instrução.
             pendingMigrations = _schemaState.PendingMigrations,
@@ -162,7 +173,7 @@ public sealed class ControllersController : ControllerEndpointBase
         return Ok(new
         {
             controller.Id, controller.Name, controller.IpAddress, controller.Port, controller.SerialNumber,
-            controller.SupportsWaitRepeatMessage, controller.ConnectionMode,
+            controller.SupportsWaitRepeatMessage, controller.ConnectionMode, controller.EventChannel,
             controller.TimeoutMs, controller.RestartCount, controller.LastClockSyncAtUtc,
             controller.HomeAssistantRoomId,
             controller.IsRoom,
@@ -172,7 +183,30 @@ public sealed class ControllersController : ControllerEndpointBase
             HasCommunicationPassword = !string.IsNullOrEmpty(controller.CommunicationPassword),
             controller.ApiBaseUrl,
             HasApiPassword = !string.IsNullOrEmpty(controller.ApiPassword),
+            controller.MaintenanceSinceUtc,
+            controller.MaintenanceNote,
         });
+    }
+
+    public sealed record SetMaintenanceRequest(bool Enabled, string? Note);
+
+    /// <summary>
+    /// Liga/desliga o modo manutenção da porta. Ligado: o sistema para o tráfego AUTOMÁTICO para
+    /// ela (monitoramento, coleta, cadastros, remoções), sem tocar o aparelho. Desligado: reenvia
+    /// as grades de horário e devolve à fila o que ficou esperando. Auditado.
+    /// </summary>
+    [HttpPut("{id:guid}/maintenance")]
+    [Authorize(Roles = "Admin,Operator")]
+    public async Task<IActionResult> SetMaintenance(Guid id, [FromBody] SetMaintenanceRequest request,
+        [FromServices] ControllerMaintenanceService maintenance, CancellationToken ct)
+    {
+        if (request.Note is { Length: > ControllerMaintenanceService.MaxNoteLength })
+            return BadRequest($"O motivo da manutenção aceita no máximo {ControllerMaintenanceService.MaxNoteLength} caracteres.");
+
+        var state = request.Enabled
+            ? await maintenance.EnterAsync(id, request.Note, User.Identity?.Name, ct)
+            : await maintenance.LeaveAsync(id, User.Identity?.Name, ct);
+        return state is null ? NotFound() : Ok(state);
     }
 
     /// <summary>Status de sincronização (DeviceSyncStatus) de todos os usuários neste controlador.</summary>
@@ -213,6 +247,7 @@ public sealed class ControllersController : ControllerEndpointBase
             CommunicationPassword = request.CommunicationPassword ?? string.Empty,
             SupportsWaitRepeatMessage = request.SupportsWaitRepeatMessage,
             ConnectionMode = request.ConnectionMode,
+            EventChannel = request.EventChannel,
             // O painel web mora no MESMO IP do protocolo — deriva quando não informado.
             ApiBaseUrl = string.IsNullOrWhiteSpace(request.ApiBaseUrl) ? $"http://{ip}" : request.ApiBaseUrl.TrimEnd('/'),
             ApiPassword = request.ApiPassword ?? string.Empty,
@@ -258,6 +293,7 @@ public sealed class ControllersController : ControllerEndpointBase
             controller.CommunicationPassword = request.CommunicationPassword;
         controller.SupportsWaitRepeatMessage = request.SupportsWaitRepeatMessage;
         controller.ConnectionMode = request.ConnectionMode;
+        controller.EventChannel = request.EventChannel;
         controller.TimeoutMs = request.TimeoutMs;
         controller.RestartCount = request.RestartCount;
         controller.HomeAssistantRoomId = (request.HomeAssistantRoomId ?? string.Empty).Trim();
