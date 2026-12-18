@@ -11,6 +11,28 @@ export type ControllerConnectionMode = "TcpClient" | "TcpServerClient" | "Udp";
 // o aparelho: ele precisa estar configurado localmente para discar no modo escolhido.
 export type EventChannel = "Sdk" | "HttpPhoneHome";
 
+// Modo "aparelho chama o servidor" (phone-home TCP) de uma porta.
+export interface PhoneHomeState {
+  serverEnabled: boolean;
+  serverRunning: boolean;
+  advertisedServerIp: string;
+  port: number;
+  /** A porta está no modo phone-home no cadastro. */
+  active: boolean;
+  /** Conexão aberta agora pelo aparelho, ou null. */
+  session: { remoteIp: string; connectedAtUtc: string; lastSeenUtc: string } | null;
+  /** O que o aparelho reporta (só com device=true). clientMode: 0 desligado, 1 UDP, 2 TCP Client. connectStatus: 0 não conectado, 1 conectado. */
+  device: { clientMode: number; serverIp: string; lastKeepaliveUtc: string | null; connectStatus: number } | null;
+  deviceError: string | null;
+}
+
+export interface PhoneHomeEnableResult {
+  connected: boolean;
+  alreadyActive?: boolean;
+  remoteIp?: string;
+  connectStatus?: number;
+}
+
 export interface ControllerDto {
   id: string;
   name: string;

@@ -109,11 +109,20 @@ public sealed class AlarmEventRecorder : BackgroundService
         var serialNumbers = batch.Select(e => e.ControllerSerialNumber).Distinct().ToList();
         var controllers = await db.Controllers
             .Where(c => serialNumbers.Contains(c.SerialNumber))
-            .Select(c => new { c.SerialNumber, c.Id, c.Name })
+            .Select(c => new { c.SerialNumber, c.Id, c.Name, c.ConnectionMode })
             .ToDictionaryAsync(c => c.SerialNumber, ct);
 
         foreach (var e in batch)
         {
+            if (!PhoneHomeRules.AcceptsPushedEvent(e.ViaPhoneHome,
+                    controllers.TryGetValue(e.ControllerSerialNumber, out var mode) ? mode.ConnectionMode : null))
+            {
+                _logger.LogWarning(
+                    "Alarme descartado: chegou por conexão phone-home alegando ser do SN {Sn}, que não está nesse modo.",
+                    e.ControllerSerialNumber);
+                continue;
+            }
+
             controllers.TryGetValue(e.ControllerSerialNumber, out var controller);
             db.AlarmEvents.Add(new AlarmEvent
             {

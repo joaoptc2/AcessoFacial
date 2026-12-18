@@ -3,6 +3,7 @@ using HospitalAccess.Application.Diagnostics;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using HospitalAccess.Api.Options;
+using HospitalAccess.Domain.Enums;
 using HospitalAccess.Gateway;
 using HospitalAccess.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
@@ -144,7 +145,9 @@ public sealed class DeviceHealthBackgroundService : BackgroundService
         }
 
         // Relocalização vale também para porta em manutenção: se ela reaparecer em outro IP, melhor saber.
-        if (!offlineControllers.IsEmpty) await TryRelocateOfflineAsync(offlineControllers.ToList(), ct);
+        // Porta phone-home fica de fora: o IP dela vem da própria conexão.
+        var relocatable = offlineControllers.Where(c => c.ConnectionMode != ControllerConnectionMode.TcpServerClient).ToList();
+        if (relocatable.Count > 0) await TryRelocateOfflineAsync(relocatable, ct);
     }
 
     /// <summary>
@@ -206,7 +209,15 @@ public sealed class DeviceHealthBackgroundService : BackgroundService
             // Push recente prova presença sem custo de rede: aparelho falou conosco há menos de
             // dois ciclos (evento, keep-alive 0x22 ou teste 0xA0).
             var lastPush = _gateway.GetLastPushActivityUtc(controller.SerialNumber);
-            if (lastPush is not null && DateTime.UtcNow - lastPush < _interval * 2)
+            if (controller.ConnectionMode == ControllerConnectionMode.TcpServerClient)
+            {
+                // Phone-home: presença = a conexão que ele abriu. Não pingar o IP cadastrado —
+                // com DHCP ele pode já pertencer a outro aparelho e daria um falso "online".
+                reachable = _gateway.GetPhoneHomeSession(controller.SerialNumber) is not null;
+                if (!reachable)
+                    error = "Aparelho não está conectado ao servidor (modo phone-home): confira energia/rede e o modo cliente TCP do aparelho.";
+            }
+            else if (lastPush is not null && DateTime.UtcNow - lastPush < _interval * 2)
             {
                 reachable = true;
             }

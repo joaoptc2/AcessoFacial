@@ -6,6 +6,12 @@ namespace HospitalAccess.Gateway;
 public sealed class DeviceAccessEvent
 {
     public required string ControllerSerialNumber { get; init; }
+
+    /// <summary>
+    /// Chegou por uma conexão que o APARELHO abriu (phone-home). Quem grava só aceita se o
+    /// controlador estiver nesse modo: a porta do servidor aceita qualquer um que diga um SN.
+    /// </summary>
+    public bool ViaPhoneHome { get; init; }
     public DateTime TimestampUtc { get; init; }
     public uint? UserCode { get; init; }
 

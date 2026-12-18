@@ -175,6 +175,36 @@ public interface IDeviceGateway
     void ForgetController(Controller controller);
 
     /// <summary>
+    /// Abre o servidor TCP que recebe as conexões dos aparelhos no modo "aparelho chama o
+    /// servidor". Devolve se a porta foi aberta. Conexões que ficarem sem nenhum pacote por mais
+    /// de <paramref name="idleTimeout"/> são derrubadas (conexão meio-aberta após queda de rede).
+    /// </summary>
+    Task<bool> StartPhoneHomeServerAsync(string listenAddress, int port, TimeSpan idleTimeout, CancellationToken ct = default);
+
+    /// <summary>O servidor phone-home está aberto e escutando?</summary>
+    bool IsPhoneHomeServerRunning { get; }
+
+    /// <summary>Conexão phone-home aberta agora por este SN, ou null.</summary>
+    Connections.PhoneHomeSession? GetPhoneHomeSession(string serialNumber);
+
+    /// <summary>
+    /// Configura o aparelho, pelo canal que já funciona, para discar para o servidor: grava o
+    /// IP/porta do servidor na rede (sem mexer em IP/DHCP do próprio aparelho), o intervalo de
+    /// keep-alive e o modo cliente TCP, e pede a conexão imediata. Devolve o código do pedido de
+    /// conexão (1 = conectou; ver <c>RequireConnectServer_Result</c>).
+    /// </summary>
+    Task<int> ConfigurePhoneHomeClientAsync(Controller controller, string serverIp, int serverPort, int keepaliveSeconds, CancellationToken ct = default);
+
+    /// <summary>Desliga o modo cliente do aparelho (ele volta a só esperar que o servidor disque).</summary>
+    Task DisablePhoneHomeClientAsync(Controller controller, CancellationToken ct = default);
+
+    /// <summary>Estado do modo cliente como o aparelho reporta (modo, servidor, último keep-alive, conectado?).</summary>
+    Task<PhoneHomeClientStatus> ReadPhoneHomeClientStatusAsync(Controller controller, CancellationToken ct = default);
+
+    /// <summary>Um aparelho abriu conexão (ou mudou de IP) no servidor phone-home.</summary>
+    event EventHandler<PhoneHomeContact> PhoneHomeContactReceived;
+
+    /// <summary>
     /// Evento de acesso em tempo real empurrado por um controlador.
     /// A implementação assina os eventos do SDK e dispara este callback.
     /// </summary>
@@ -198,6 +228,8 @@ public sealed class DeviceCommandException : Exception
 public sealed class DeviceAlarmEvent
 {
     public required string ControllerSerialNumber { get; init; }
+    /// <summary>Chegou por conexão phone-home — ver <see cref="DeviceAccessEvent.ViaPhoneHome"/>.</summary>
+    public bool ViaPhoneHome { get; init; }
     public DateTime TimestampUtc { get; init; }
     public Domain.Enums.AlarmKind Kind { get; init; }
     public int RawEventCode { get; init; }

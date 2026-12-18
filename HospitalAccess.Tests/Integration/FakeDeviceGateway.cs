@@ -153,9 +153,16 @@ public sealed class FakeDeviceGateway : IDeviceGateway
     public Task StartMonitoringAsync(Controller controller, CancellationToken ct = default) => NotUsed();
     public Task StopMonitoringAsync(Controller controller, CancellationToken ct = default) => NotUsed();
     public Task<bool> IsMonitoringActiveAsync(Controller controller, CancellationToken ct = default) => NotUsed<bool>();
+    public Task<bool> StartPhoneHomeServerAsync(string listenAddress, int port, TimeSpan idleTimeout, CancellationToken ct = default) => NotUsed<bool>();
+    public bool IsPhoneHomeServerRunning => false;
+    public HospitalAccess.Gateway.Connections.PhoneHomeSession? GetPhoneHomeSession(string serialNumber) => null;
+    public Task<int> ConfigurePhoneHomeClientAsync(Controller controller, string serverIp, int serverPort, int keepaliveSeconds, CancellationToken ct = default) => NotUsed<int>();
+    public Task DisablePhoneHomeClientAsync(Controller controller, CancellationToken ct = default) => NotUsed();
+    public Task<PhoneHomeClientStatus> ReadPhoneHomeClientStatusAsync(Controller controller, CancellationToken ct = default) => NotUsed<PhoneHomeClientStatus>();
 
 #pragma warning disable CS0067 // os eventos existem no contrato; o caminho de sync não os dispara
     public event EventHandler<DeviceAccessEvent>? AccessEventReceived;
     public event EventHandler<DeviceAlarmEvent>? AlarmEventReceived;
+    public event EventHandler<PhoneHomeContact>? PhoneHomeContactReceived;
 #pragma warning restore CS0067
 }

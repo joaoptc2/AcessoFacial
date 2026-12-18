@@ -3,7 +3,7 @@
 // da aplicação continuam sendo `from "../lib/api"`.
 
 import { buildQuery, request, requestBlob } from "./http";
-import type { AlarmSettings, ControllerDetailDto, ControllerDto, ControllerNetworkInfo, CreateControllerRequest, DiscoveredController, EventChannel, EventPhotoListItem, KioskSettings, MaintenanceState, PersonnelAudit, PersonnelAuditSnapshot, RelocateResult, SyncOverviewDto, SyncStatusDto, UpdateControllerRequest } from "./types.controllers";
+import type { AlarmSettings, ControllerDetailDto, ControllerDto, ControllerNetworkInfo, CreateControllerRequest, DiscoveredController, EventChannel, EventPhotoListItem, KioskSettings, MaintenanceState, PersonnelAudit, PhoneHomeEnableResult, PhoneHomeState, PersonnelAuditSnapshot, RelocateResult, SyncOverviewDto, SyncStatusDto, UpdateControllerRequest } from "./types.controllers";
 import type { CreateVisitorRequest, LoginResponse, StaffRole, StaffUserDto, UserAccessReport, UserAuditLogEntry, UserDetailDto, UserGroupDto, UserGroupRequest, UserListPage, VisitorListItemDto } from "./types.people";
 import type { DeviceTraceSummary, AccessLogPage, DoorScheduleDto, ScheduleWindowDto, AlarmEventPage, BackupFileDto, BackupListDto, BedActionResult, BedDto, BedHistoryPage, DashboardDto, DevLogsResponse, EmergencyResultDto, HolidayDto, HolidayRequest, SystemSettingsDto, TvStatusDto, UpdateSettingsRequest } from "./types.operations";
 
@@ -47,6 +47,12 @@ export const api = {
   triggerFireAlarm: (id: string) => request<void>(`/controllers/${id}/alarm-fire`, { method: "POST" }),
   // Reinicia o controlador agora (fica fora do ar durante o boot físico).
   rebootController: (id: string) => request<void>(`/controllers/${id}/reboot`, { method: "POST" }),
+  // Modo "aparelho chama o servidor": estado (device=true pergunta ao aparelho), ativar e desativar.
+  getPhoneHome: (id: string, device = false) =>
+    request<PhoneHomeState>(`/controllers/${id}/phone-home${device ? "?device=true" : ""}`),
+  enablePhoneHome: (id: string) => request<PhoneHomeEnableResult>(`/controllers/${id}/phone-home/enable`, { method: "POST" }),
+  disablePhoneHome: (id: string, force = false) =>
+    request<void>(`/controllers/${id}/phone-home/disable${force ? "?force=true" : ""}`, { method: "POST" }),
   // Exclui uma pessoa específica (por código) do controlador (auditoria / conflito).
   deletePersonFromDevice: (id: string, userCode: number) =>
     request<void>(`/controllers/${id}/persons/${userCode}`, { method: "DELETE" }),

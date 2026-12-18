@@ -115,11 +115,16 @@ builder.Services.AddSingleton<IDeviceTraceSink>(sp => sp.GetRequiredService<Devi
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DeviceTraceRecorder>());
 
 // Gateway de dispositivos (SDK DoNetDrive). Singleton: o ConnectorAllocator é único.
+// PhoneHomeSessions: quem está conectado no servidor phone-home — a MESMA instância na fábrica
+// (que manda os comandos pela conexão do aparelho) e no gateway (que a alimenta).
+builder.Services.Configure<PhoneHomeOptions>(builder.Configuration.GetSection(PhoneHomeOptions.SectionName));
+builder.Services.AddSingleton<HospitalAccess.Gateway.Connections.PhoneHomeSessions>();
 builder.Services.AddSingleton<ControllerConnectionFactory>();
 builder.Services.AddSingleton<IDeviceGateway>(sp => new DoNetDriveGateway(
     sp.GetRequiredService<ControllerConnectionFactory>(),
     sp.GetRequiredService<TimeZoneInfo>(),
-    sp.GetRequiredService<ILogger<DoNetDriveGateway>>())
+    sp.GetRequiredService<ILogger<DoNetDriveGateway>>(),
+    sp.GetRequiredService<HospitalAccess.Gateway.Connections.PhoneHomeSessions>())
 {
     FaceUploadWireRetries = sp.GetRequiredService<IOptions<SyncRetryOptions>>().Value.FaceUploadWireRetries,
     TraceSink = sp.GetRequiredService<IDeviceTraceSink>(),
@@ -199,6 +204,10 @@ builder.Services.AddHostedService<OfflineRecordCollectorBackgroundService>();
 
 // Heartbeat/health-check dos controladores (alimenta o painel de status).
 builder.Services.AddHostedService<DeviceHealthBackgroundService>();
+
+// Servidor phone-home (PhoneHome:Enabled): os aparelhos discam para cá e o IP do cadastro
+// acompanha a conexão — com DHCP e MAC aleatório, o IP muda a cada reinício.
+builder.Services.AddHostedService<PhoneHomeBackgroundService>();
 
 // Expurgo de dados conforme a política de retenção (LGPD, ver tela de Configurações).
 builder.Services.AddHostedService<DataRetentionBackgroundService>();

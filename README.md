@@ -232,6 +232,80 @@ registrada nas seções 1-2 para o restante do gateway.
 
 ---
 
+## Aparelho chama o servidor (phone-home TCP) — para usar DHCP
+
+**Problema:** o MAC dos 8190H é aleatório a cada reinício, então com DHCP o IP muda e o
+servidor (que disca para o IP cadastrado) perde o aparelho. A relocalização por broadcast
+remenda isso, mas depende de varredura e de estar na mesma L2.
+
+**Solução:** inverter quem disca. No modo cliente "TCP Client" do protocolo (0x01 0x30), o
+aparelho abre a conexão com o nosso servidor TCP e manda keep-alive (0x19 0x22) com o
+**número de série**. O servidor reconhece o aparelho pelo SN, responde pela mesma conexão e
+passa a mandar os comandos por ela (`CommandDetailFactory.ConnectType.TCPServerClient` + a chave
+do canal, como o modo "TCP Server" do demo oficial). O IP deixa de importar; o do cadastro
+acompanha a conexão (`PhoneHomeBackgroundService`, auditado como `IpPhoneHome a→b`).
+
+**Por porta**, `Controller.ConnectionMode = TcpServerClient`. As demais continuam no modo em
+que o servidor disca — os dois modos convivem.
+
+### Configuração do servidor
+Seção `PhoneHome` (ver `appsettings.example.json`; em produção, variáveis no `api.env`):
+`PhoneHome__Enabled=true`, `PhoneHome__Port` (padrão 8000), `PhoneHome__AdvertisedServerIp`
+(IPv4 deste servidor na rede dos aparelhos — é o que fica gravado neles). Libere a porta no
+firewall do servidor **para a rede dos aparelhos**. Na subida, o log diz
+`Phone-home: servidor TCP escutando em …` (ou o erro, se a porta estiver ocupada).
+
+### Ativar numa porta (piloto)
+Tela do controlador → aba **Rede** → "Aparelho chama o servidor" → **Ativar nesta porta**.
+Pelo canal que já funciona, o servidor grava no aparelho o keep-alive, o modo cliente TCP e o
+IP/porta do servidor (sem mexer no IP/DHCP do próprio aparelho) e pede a conexão. **Só depois
+que a conexão chega** (até 30 s) a porta troca de modo no cadastro; se não chegar, nada muda e
+a tela mostra o motivo que o aparelho reportou. "Verificar no aparelho" lê o estado do modo
+cliente direto do aparelho (modo, servidor, conectado, último keep-alive).
+
+Com a porta ativa e conectada, **aí sim** ligue o DHCP na mesma aba e salve. Desativar volta a
+porta ao modo em que o servidor disca (desliga o modo cliente no aparelho; "trocar só o
+cadastro" se ele não responder).
+
+### Comportamento
+- Presença (health-check): porta phone-home está online se a conexão dela está aberta. O IP
+  cadastrado não é pingado — com DHCP ele pode já ser de outro aparelho. Ela também fica fora da
+  relocalização por broadcast.
+- Conexão sem nenhum pacote por mais de `IdleTimeoutSeconds` (padrão 3× o keep-alive, mínimo
+  90 s) é derrubada para o aparelho reconectar; reconexão substitui e fecha a conexão antiga.
+- Comando para porta phone-home sem conexão aberta falha na hora com mensagem clara, sem
+  esperar timeout de rede.
+- Aparelho que disca mas não está cadastrado gera aviso no log (1×/hora por SN). Aparelho
+  cadastrado no modo antigo que disca não tem o IP alterado — o IP cadastrado é quem manda ali.
+- Se o IP novo de um aparelho phone-home ainda estiver no cadastro de outro controlador, o log
+  avisa (com DHCP, o servidor discaria para o aparelho errado naquela outra porta).
+- **Segurança.** O aparelho se identifica só pelo SN (está na etiqueta), e a senha de
+  comunicação não autentica ninguém: ela vai em claro dentro de cada comando. Ou seja, qualquer
+  máquina que alcance a porta do servidor pode se dizer uma porta e passaria a receber os
+  comandos dela, inclusive as fotos de face dos cadastros. Por isso:
+  1. **A porta do servidor só pode ser alcançável a partir da rede exclusiva dos aparelhos**
+     (firewall). É a fronteira de confiança real.
+  2. Um SN ativo numa conexão não pode ser tomado por outro IP: a conexão nova é recusada (log
+     `RECUSADA`) até a original ficar em silêncio por até 60 s. O aparelho que reiniciou e pegou
+     IP novo do DHCP entra assim que a conexão antiga silenciar; reconexão do mesmo IP entra na hora.
+  3. Evento de acesso/alarme que chega por phone-home de uma porta que **não** está nesse modo
+     é descartado (não vai para o log de auditoria); a coleta offline recupera os legítimos.
+  4. Toda troca de IP fica na auditoria do controlador (`IpPhoneHome a→b`). Uma troca que ninguém
+     esperava é o sinal de alguém se passando por um aparelho que estava fora do ar.
+
+### O que foi verificado
+Contra as **DLLs reais do SDK** (Core 2.9.0), com um aparelho **simulado** que fala o formato
+de pacote do documento de protocolo (0x7E, SN em ASCII, soma de verificação): o servidor abre a
+porta; o keep-alive identifica o SN e recebe resposta (0x19 0xA0 0xA0) pela mesma conexão; um
+`ReadSN` real sai pela conexão do aparelho e a resposta volta; desconexão, reconexão (a antiga é
+fechada) e conexão muda (derrubada pela varredura) funcionam. Dois comportamentos do SDK
+descobertos nesse teste e já tratados: o evento `ClientOnline` **não dispara** nesta versão (a
+conexão aceita chega por `ConnectorConnectedEvent`), e `CloseConnector` com um detalhe recriado
+pela chave **não fecha** o canal (é preciso `GetConnector(chave).CloseAsync()`). **Não testado
+com um 8190H físico** — o piloto em 1-2 portas é essa validação.
+
+---
+
 ## Integração HTTP com o painel web do controlador (QR real + provisionamento + eventos)
 
 Além do protocolo binário DoNetDrive por TCP (o Gateway/SDK, seções 1-9), o sistema fala com o

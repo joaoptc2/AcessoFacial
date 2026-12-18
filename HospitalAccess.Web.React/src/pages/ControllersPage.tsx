@@ -576,9 +576,15 @@ export function ControllersPage() {
                   onChange={(e) => setForm({ ...form, connectionMode: e.target.value as ControllerConnectionMode })}
                 >
                   <option value="TcpClient">TCP (servidor disca)</option>
-                  <option value="TcpServerClient">TCP phone-home</option>
+                  <option value="TcpServerClient">Aparelho chama o servidor (phone-home)</option>
                   <option value="Udp">UDP</option>
                 </select>
+                {form.connectionMode === "TcpServerClient" && (
+                  <p className="text-muted" style={{ fontSize: "0.8rem", marginTop: "0.25rem", marginBottom: 0 }}>
+                    Prefira o botão "Ativar" na aba Rede do controlador: ele configura o aparelho e só troca o modo
+                    depois que a conexão chega. Trocar só aqui deixa a porta sem comunicação até o aparelho discar.
+                  </p>
+                )}
               </div>
               <div className="form-field" style={{ minWidth: 200 }}>
                 <label>Canal de eventos</label>

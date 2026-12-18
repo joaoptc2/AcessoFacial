@@ -13,6 +13,7 @@ import {
   type PersonnelAudit,
 } from "../lib/api";
 import { refreshControllerStatus, useControllerStatus } from "../lib/controllerStatusStore";
+import { PhoneHomeCard } from "../components/controllers/PhoneHomeCard";
 import { useFeedback } from "../lib/feedback";
 
 const TABS = ["Rede", "Relógio", "Alarmes", "Ajustes Locais", "Auditoria", "Fotos de Evento", "Log de Acessos", "Manutenção"] as const;
@@ -519,6 +520,21 @@ export function ControllerDetailPage() {
             </div>
           </div>
         ))}
+
+      {activeTab === "Rede" && id && (
+        <PhoneHomeCard
+          controllerId={id}
+          onChanged={async () => {
+            // Ativar grava IP/porta do servidor no aparelho e pode trocar o IP do cadastro.
+            setController(await api.getController(id));
+            try {
+              setNetwork(await api.getNetwork(id));
+            } catch {
+              // a leitura da rede é só para atualizar o formulário
+            }
+          }}
+        />
+      )}
 
       {activeTab === "Relógio" && (
         <div className="card" style={{ maxWidth: 480 }}>
