@@ -342,9 +342,22 @@ build e aplique-o no servidor. Duas opções:
 dotnet ef migrations script --idempotent \
   --project HospitalAccess.Infrastructure --startup-project HospitalAccess.Api \
   -o migracao.sql
-# No servidor, dentro de uma janela de manutenção e após backup:
-psql "$CONNECTION_STRING" -f migracao.sql
+# No servidor, dentro de uma janela de manutenção e após backup — ver "Rodando o psql" abaixo:
+psql "host=localhost port=5432 dbname=hospital_access user=app" -f migracao.sql
 ```
+
+> **Rodando o psql.** Use os MESMOS dados da aplicação, que estão em
+> `ConnectionStrings__Postgres` no `/etc/hospitalaccess/api.env`:
+> ```bash
+> sudo grep ConnectionStrings__Postgres /etc/hospitalaccess/api.env
+> # ex.: Host=localhost;Port=5432;Database=hospital_access;Username=app;Password=...
+> ```
+> O `psql` **não** aceita esse formato (`Chave=valor;`): monte no formato dele, com espaços —
+> `host=… port=… dbname=… user=…` (sem `Port=` na string da aplicação, a porta é 5432) — e digite
+> a senha quando pedir. Use `host=localhost` (TCP): sem ele o `psql` vai pelo socket local e tenta
+> entrar com o seu usuário do Linux (`FATAL: role "<seu usuário>" does not exist`). Rode com o
+> usuário da aplicação (dono das tabelas), não com o `postgres` — uma migration que crie tabela
+> nova a deixaria com dono `postgres` e a aplicação sem acesso a ela.
 
 **b) Bundle de migração** (executável autônomo, não precisa do SDK no servidor):
 ```bash
@@ -353,7 +366,7 @@ dotnet ef migrations bundle --self-contained -r linux-x64 \
   --project HospitalAccess.Infrastructure --startup-project HospitalAccess.Api \
   -o efbundle
 # No servidor:
-./efbundle --connection "$CONNECTION_STRING"
+./efbundle --connection "<o valor de ConnectionStrings__Postgres do api.env, como está>"
 ```
 
 Fluxo completo da atualização:
@@ -383,14 +396,17 @@ sudo cp -a /opt/hospitalaccess/api /opt/hospitalaccess/api.anterior
 sudo rsync -a /tmp/publish/api/ /opt/hospitalaccess/api/     # de outra máquina: build:/tmp/publish/api/
 sudo chown -R hospitalaccess:hospitalaccess /opt/hospitalaccess/api
 
-# Só se houver migration nova:
-# psql "$CONNECTION_STRING" -f migracao.sql
+# Só se houver migration nova (dados de conexão: ver "Rodando o psql", acima):
+# psql "host=localhost port=5432 dbname=hospital_access user=app" -f migracao.sql
 
 sudo systemctl start hospitalaccess-api
 ```
 
 **3. Verificação:**
 ```bash
+# migrations aplicadas (as mais recentes no topo):
+psql "host=localhost port=5432 dbname=hospital_access user=app" \
+  -c 'select "MigrationId" from "__EFMigrationsHistory" order by 1 desc limit 3;'
 systemctl status hospitalaccess-api --no-pager            # active (running)
 journalctl -u hospitalaccess-api -n 100 --no-pager | grep -iE "DESATUALIZADO|fail|crit|exception"
 ldd /opt/hospitalaccess/api/libSkiaSharp.so | grep "not found"   # nada = biblioteca de imagem ok
